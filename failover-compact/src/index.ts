@@ -63,13 +63,47 @@
  *   - Compaction runs through the session's configured compaction model
  *     (`agents.defaults.compaction.model`). Point that at a working model —
  *     if it is the dead primary, the compaction 429s like everything else.
+ *
+ * v0.2.0 model guard (the bootstrap trap): when primary, compaction, and
+ * judge are the same model and the provider rejects it (plan inclusion,
+ * auth, quota), every turn and every compaction dies on the same
+ * rejection and no turn can run to repair the config. The guard breaks
+ * the trap two ways (see model-guard.ts): a per-model circuit breaker
+ * fed by model_call_ended outcomes drives a before_model_resolve
+ * override to the first healthy chain model (configured fallbacks, then
+ * guard fallbacks), and a hard compaction failure rotates
+ * agents.defaults.compaction.model to the next healthy chain entry
+ * (verified by config readback) and retries. The guard never overrides
+ * a healthy primary and never throws.
  */
 
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { shouldCompact } from "./decision.js";
-import { compactSession, getSessionInputTokens } from "./gateway.js";
+import {
+  compactSession,
+  getConfigString,
+  getSessionInputTokens,
+  setConfigString,
+} from "./gateway.js";
+import {
+  ModelCircuitBreaker,
+  buildModelChain,
+  classifyModelFailure,
+  isHardFailure,
+  modelKey,
+  nextCompactionModel,
+  pickHealthyModel,
+} from "./model-guard.js";
 
 const DEFAULT_PRIMARY_MODEL = "opencode-go/deepseek-v4.1-flash";
+/**
+ * Guard fallback (v0.2.0 model guard): appended after the configured
+ * chain so a turn always has one model that does not depend on the
+ * primary provider's plan. Free OpenRouter tier, the same default the
+ * goal plugin's judge chain uses.
+ */
+const DEFAULT_GUARD_FALLBACK_MODELS = ["openrouter/nvidia/nemotron-3.5-super-vl:free"];
+const COMPACTION_MODEL_PATH = "agents.defaults.compaction.model";
 const DEFAULT_TOKEN_THRESHOLD = 100_000;
 const DEFAULT_COOLDOWN_MS = 3_600_000; // 1h
 const DEFAULT_CLI_PATH = "openclaw";
@@ -84,6 +118,10 @@ interface PluginConfig {
   dryRun?: boolean;
   cliPath?: string;
   enabledAgents?: string[];
+  /** v0.2.0: models appended after the configured chain for turn override + compaction rotation. */
+  guardFallbackModels?: string[];
+  /** v0.2.0: enable the circuit-breaker turn override + compaction rotation. Default true. */
+  modelGuardEnabled?: boolean;
 }
 
 interface ModelRef {
@@ -198,7 +236,11 @@ export default definePluginEntry({
     // ~2 min on a loaded host), so a fallback swap only took effect after a
     // forced `plugins reload`. Re-reading per run closes that lag: the next
     // run's tracking uses the fresh list, no reload needed.
-    const readRuntimeModels = (): { primary: string | null; fallbacks: string[] } => {
+    const readRuntimeModels = (): {
+      primary: string | null;
+      fallbacks: string[];
+      compactionModel: string | null;
+    } => {
       try {
         const runtimeConfig = (api as unknown as {
           runtime?: { config?: { current?: () => unknown } };
@@ -215,6 +257,12 @@ export default definePluginEntry({
           "model",
           "fallbacks",
         ]);
+        const configuredCompactionModel = readConfigPath(runtimeConfig, [
+          "agents",
+          "defaults",
+          "compaction",
+          "model",
+        ]);
         return {
           primary:
             typeof configuredPrimary === "string" && configuredPrimary.trim()
@@ -225,10 +273,14 @@ export default definePluginEntry({
                 (m): m is string => typeof m === "string" && !!m.trim(),
               )
             : [],
+          compactionModel:
+            typeof configuredCompactionModel === "string" && configuredCompactionModel.trim()
+              ? configuredCompactionModel.trim()
+              : null,
         };
       } catch {
         // Runtime config is best-effort; plugin config and defaults still apply.
-        return { primary: null, fallbacks: [] };
+        return { primary: null, fallbacks: [], compactionModel: null };
       }
     };
 
@@ -256,9 +308,22 @@ export default definePluginEntry({
     const lastCompactAt = new Map<string, number>();
     const sizeCache = new Map<string, { tokens: number | null; at: number }>();
 
+    // v0.2.0 model guard: per-model circuit breaker fed by
+    // model_call_ended outcomes. A hard failure (plan-inclusion / auth /
+    // quota) opens the breaker immediately; before_model_resolve then
+    // overrides the run to the first healthy chain model, so a turn can
+    // run — and repair the config — even when the configured primary is
+    // provider-rejected. See model-guard.ts for the trap this breaks.
+    const modelGuardEnabled = cfg.modelGuardEnabled !== false;
+    const guardFallbackModels: string[] = Array.isArray(cfg.guardFallbackModels)
+      ? cfg.guardFallbackModels.filter((m): m is string => typeof m === "string" && !!m.trim())
+      : DEFAULT_GUARD_FALLBACK_MODELS;
+    const breaker = new ModelCircuitBreaker();
+
     log(
       `started (primary=${primaryModel}, fallbacks=[${fallbackModels.join(", ")}], ` +
-        `threshold=${tokenThreshold}, cooldownMs=${cooldownMs}, dryRun=${dryRun})`,
+        `threshold=${tokenThreshold}, cooldownMs=${cooldownMs}, dryRun=${dryRun}, ` +
+        `modelGuard=${modelGuardEnabled}, guardFallbacks=[${guardFallbackModels.join(", ")}])`,
     );
 
     const isFallbackModel = (ref: ModelRef | null): boolean => {
@@ -342,10 +407,64 @@ export default definePluginEntry({
           usage.fallbackUsed = true;
           if (failed) usage.fallbackFailed = true;
         }
+        // v0.2.0: feed the circuit breaker. The ended event carries an
+        // errorCategory (and, on some builds, an error text); classify
+        // from both. A completed call clears the model's breaker.
+        if (modelGuardEnabled && ref) {
+          if (failed) {
+            const category = readField(event, "errorCategory");
+            const errorText = readField(event, "error", "errorMessage", "message");
+            const cls = classifyModelFailure(
+              `${typeof category === "string" ? category : ""} ${
+                typeof errorText === "string" ? errorText : ""
+              }`,
+            );
+            breaker.recordFailure(ref.bare, cls, Date.now());
+            if (isHardFailure(cls)) {
+              log(
+                `model guard: ${ref.bare} hard failure (${cls}); breaker open until ` +
+                  `${breaker.openUntil(ref.bare, Date.now()) ?? "?"}`,
+              );
+            }
+          } else {
+            breaker.recordSuccess(ref.bare);
+          }
+        }
       } catch {
         // Observation must never break a run.
       }
     };
+
+    // v0.2.0: when the configured primary's breaker is open, override
+    // this run to the first healthy chain model. Returning undefined
+    // leaves the operator's resolution untouched — the guard only acts
+    // on observed hard failures, never on a healthy primary.
+    api.on("before_model_resolve", (event, ctx) => {
+      try {
+        if (!modelGuardEnabled) return undefined;
+        const agentId = getAgentId(ctx, event);
+        if (agentId && enabledAgents.size > 0 && !enabledAgents.has(agentId)) return undefined;
+        const fresh = readRuntimeModels();
+        const primary = fresh.primary ?? primaryModel;
+        const chain = buildModelChain(
+          primary,
+          fresh.fallbacks.length > 0 ? fresh.fallbacks : fallbackModels,
+          guardFallbackModels,
+        );
+        const pick = pickHealthyModel(chain, breaker, Date.now());
+        if (!pick) return undefined;
+        if (modelKey(pick.model) === modelKey(primary) && !pick.probe) return undefined;
+        log(
+          `model guard: primary ${primary} breaker open (${breaker.lastFailureClass(primary) ?? "unknown"}); ` +
+            `overriding run to ${pick.model}${pick.probe ? " (probe: all breakers open)" : ""}, ` +
+            `fallbacks=[${pick.fallbacks.join(", ")}]`,
+        );
+        return { modelOverride: pick.model, fallbacksOverride: pick.fallbacks };
+      } catch {
+        // A guard error must never break model resolution.
+        return undefined;
+      }
+    });
 
     api.on("model_call_started", (event, ctx) => {
       trackModelCall(ctx, event, "started", false);
@@ -475,7 +594,70 @@ export default definePluginEntry({
           // failing once. The cooldown arms ONLY on success: a failed
           // attempt must not block the next run from retrying (v0.1.2 armed
           // it on failure, so the 03:34 run would have skipped compaction).
+          // v0.2.0 compaction-model rotation: sessions.compact has no
+          // per-call model override, so when the configured compaction
+          // model is breaker-open (or a compaction just failed hard on
+          // it), rotate agents.defaults.compaction.model to the next
+          // healthy chain entry via the CLI, verify by readback, and
+          // retry. Without this, a dead compaction model means the
+          // session can never shrink and every turn re-dies in
+          // compaction — the bootstrap trap.
+          const rotateCompactionModel = async (reason: string): Promise<boolean> => {
+            if (!modelGuardEnabled) return false;
+            try {
+              const runtime = readRuntimeModels();
+              const current =
+                runtime.compactionModel ??
+                (await getConfigString(COMPACTION_MODEL_PATH, {
+                  cliPath,
+                  timeoutMs: LIST_TIMEOUT_MS,
+                }));
+              const chain = buildModelChain(
+                runtime.primary ?? primaryModel,
+                runtime.fallbacks.length > 0 ? runtime.fallbacks : fallbackModels,
+                guardFallbackModels,
+              );
+              const next = nextCompactionModel(chain, current, breaker, Date.now());
+              if (!next) {
+                log(
+                  `session ${sessionKey}: compaction rotation unavailable (${reason}); ` +
+                    `no healthy alternative to ${current ?? "unknown"}`,
+                );
+                return false;
+              }
+              await setConfigString(COMPACTION_MODEL_PATH, next, {
+                cliPath,
+                timeoutMs: LIST_TIMEOUT_MS,
+              });
+              const readback = await getConfigString(COMPACTION_MODEL_PATH, {
+                cliPath,
+                timeoutMs: LIST_TIMEOUT_MS,
+              });
+              const ok = readback !== null && modelKey(readback) === modelKey(next);
+              log(
+                `session ${sessionKey}: compaction model rotated ${current ?? "unknown"} -> ${next} ` +
+                  `(${reason}); readback ${ok ? "verified" : `MISMATCH (${readback ?? "null"})`}`,
+              );
+              return ok;
+            } catch (err) {
+              log(
+                `session ${sessionKey}: compaction rotation failed (${err instanceof Error ? err.message : String(err)})`,
+              );
+              return false;
+            }
+          };
+
+          if (modelGuardEnabled) {
+            const runtime = readRuntimeModels();
+            if (runtime.compactionModel && breaker.isOpen(runtime.compactionModel, Date.now())) {
+              await rotateCompactionModel(
+                `compaction model ${runtime.compactionModel} breaker open (${breaker.lastFailureClass(runtime.compactionModel) ?? "unknown"})`,
+              );
+            }
+          }
+
           const maxAttempts = 4;
+          let rotations = 0;
           let done = false;
           for (let attempt = 1; attempt <= maxAttempts && !done; attempt++) {
             try {
@@ -494,9 +676,26 @@ export default definePluginEntry({
                   `session ${sessionKey}: compaction blocked (active run), retry ${attempt}/${maxAttempts - 1} in 30s`,
                 );
                 await new Promise((resolve) => setTimeout(resolve, 30_000));
-              } else {
-                log(`session ${sessionKey}: compaction failed (${message})`);
+                continue;
               }
+              // v0.2.0: a hard model failure on compaction rotates the
+              // compaction model and retries, bounded by chain length.
+              const cls = classifyModelFailure(message);
+              if (modelGuardEnabled && isHardFailure(cls) && rotations < 4) {
+                const runtime = readRuntimeModels();
+                if (runtime.compactionModel) {
+                  breaker.recordFailure(runtime.compactionModel, cls, Date.now());
+                }
+                rotations++;
+                const rotated = await rotateCompactionModel(
+                  `compaction failed hard (${cls})`,
+                );
+                if (rotated) {
+                  attempt--; // rotation retry does not consume an active-run attempt
+                  continue;
+                }
+              }
+              log(`session ${sessionKey}: compaction failed (${message})`);
             }
           }
         } catch {

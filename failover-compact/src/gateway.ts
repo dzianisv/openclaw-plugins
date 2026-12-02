@@ -73,6 +73,40 @@ export async function getSessionInputTokens(
   return null;
 }
 
+/**
+ * Read one string config value by dot path (`openclaw config get`).
+ * Returns null when the path is absent or the value is not a string.
+ */
+export async function getConfigString(
+  path: string,
+  opts: GatewayCallOptions,
+): Promise<string | null> {
+  const { stdout } = await runCli(opts.cliPath, ["config", "get", path, "--json"], opts.timeoutMs);
+  const trimmed = stdout.trim();
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "string") return parsed;
+    if (typeof parsed === "object" && parsed !== null) {
+      const value = (parsed as { value?: unknown }).value;
+      return typeof value === "string" ? value : null;
+    }
+    return null;
+  } catch {
+    // Non-JSON output: a bare string value, possibly quoted.
+    const unquoted = trimmed.replace(/^"|"$/g, "");
+    return unquoted ? unquoted : null;
+  }
+}
+
+/** Set one string config value by dot path (`openclaw config set`). */
+export async function setConfigString(
+  path: string,
+  value: string,
+  opts: GatewayCallOptions,
+): Promise<void> {
+  await runCli(opts.cliPath, ["config", "set", path, value], opts.timeoutMs);
+}
+
 /** Trigger a compaction of one session. Returns the gateway's raw reply. */
 export async function compactSession(
   sessionKey: string,

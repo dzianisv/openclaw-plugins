@@ -59,6 +59,41 @@ compaction 429s like everything else. See "Configuration" below.
 
 Handlers never throw: a plugin error must never break an agent run.
 
+## Model guard (v0.2.0)
+
+When the primary, compaction, and judge models are the same model and the
+provider rejects it — plan inclusion ("Model X isn't included in your
+plan"), an expired auth token, or an exhausted quota — every turn and
+every compaction dies on the same rejection, and no turn can run to
+repair the config. That bootstrap trap froze a live gateway for days in
+Dec 2026: hourly supervisor ticks died in auto-compaction because
+compaction itself ran on the rejected model.
+
+The guard breaks the trap with a per-model circuit breaker fed by
+`model_call_ended` outcomes:
+
+- A **hard failure** (plan-inclusion / auth / quota) opens the model's
+  breaker immediately; transient failures (timeout, overload) open it
+  only after repeated consecutive failures. Breakers half-open after a
+  cooldown (6h hard, 1h quota, 15min transient) so a recovered model is
+  probed again, and any completed call clears the breaker.
+- On `before_model_resolve`, if the configured primary's breaker is
+  open, the run is overridden to the first healthy model in the chain —
+  primary, configured fallbacks, then `guardFallbackModels` (default: a
+  free OpenRouter model) — with the remaining healthy models as its
+  fallback chain. A healthy primary is never overridden. When every
+  breaker is open, the soonest-expiring model is probed.
+- When a compaction fails hard, or the configured compaction model's
+  breaker is already open, the plugin rotates
+  `agents.defaults.compaction.model` to the next healthy chain entry
+  (`openclaw config set`, verified by `config get` readback) and retries
+  the compaction. `sessions.compact` has no per-call model override, so
+  rotating the configured model is the repair path.
+
+Set `modelGuardEnabled: false` to disable both behaviors. The guard
+never throws: a guard error leaves model resolution and compaction
+exactly as the operator configured them.
+
 **Failure signal:** the plugin derives its trigger from the model calls it
 observed (`model_call_started` / `model_call_ended`), not from
 `agent_end.success`. A run that only produces an error reply still reports
