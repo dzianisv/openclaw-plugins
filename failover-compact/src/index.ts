@@ -19,9 +19,11 @@
  *     `provider/model` ids — the plugin matches on the bare name.
  *   - `agent_end` — the decision point.
  *
- * `before_model_resolve` is deliberately NOT used: its event carries only
- * the prompt, no model, so it cannot identify which model is being
- * resolved.
+ * `before_model_resolve` (v0.2.0 model guard): its event carries only
+ * the prompt, no model, so the guard identifies the model being
+ * resolved from the runtime config (readRuntimeModels) and overrides
+ * the run only when that model's circuit breaker is open. See
+ * model-guard.ts.
  *
  * Failure signal (learned live 2026-11-13): `agent_end.success` is NOT a
  * reliable failure signal. A run that only produced an error reply

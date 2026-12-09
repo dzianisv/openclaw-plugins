@@ -71,6 +71,7 @@ const GoalParamsSchema = Type.Object(
 
 const GoalToolConfigSchema = Type.Object({
   judgeModel: Type.Optional(Type.String()),
+  judgeFallbackModels: Type.Optional(Type.Array(Type.String())),
   judgeTimeoutMs: Type.Optional(Type.Number()),
   maxStalledTurns: Type.Optional(Type.Number()),
   maxJudgeOutages: Type.Optional(Type.Number()),
@@ -111,6 +112,9 @@ export default defineToolPlugin({
         const pc = (ctx.config ?? {}) as Record<string, unknown>;
         const cfg: GoalConfig = {
           judgeModel: typeof pc.judgeModel === "string" && pc.judgeModel.trim() ? pc.judgeModel.trim() : DEFAULT_CONFIG.judgeModel,
+          judgeFallbackModels: Array.isArray(pc.judgeFallbackModels)
+            ? pc.judgeFallbackModels.filter((m): m is string => typeof m === "string" && !!m.trim()).map((m) => m.trim())
+            : DEFAULT_CONFIG.judgeFallbackModels,
           judgeTimeoutMs: typeof pc.judgeTimeoutMs === "number" && pc.judgeTimeoutMs > 0 ? pc.judgeTimeoutMs : DEFAULT_CONFIG.judgeTimeoutMs,
           maxStalledTurns: typeof pc.maxStalledTurns === "number" && pc.maxStalledTurns > 0 ? pc.maxStalledTurns : DEFAULT_CONFIG.maxStalledTurns,
           maxJudgeOutages: typeof pc.maxJudgeOutages === "number" && pc.maxJudgeOutages > 0 ? pc.maxJudgeOutages : DEFAULT_CONFIG.maxJudgeOutages,

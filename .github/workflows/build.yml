@@ -1,0 +1,31 @@
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # goal-tool imports goal-plugin/dist, so build order matters:
+      # goal-plugin first, then goal-tool, then failover-compact.
+      # A red build here means HEAD cannot deploy — fix before merging.
+      - name: goal-plugin build + test
+        working-directory: goal-plugin
+        run: |
+          npm install --no-audit --no-fund
+          npm test
+      - name: goal-tool build
+        working-directory: goal-tool
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      - name: failover-compact build + test
+        working-directory: failover-compact
+        run: |
+          npm install --no-audit --no-fund
+          npm test

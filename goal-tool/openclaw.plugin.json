@@ -62,11 +62,21 @@
       "pushRoute": {
         "description": "Push route shared with the goal plugin: 'api' (default) or 'cli'. Only the goal plugin pushes; this keeps the tool-side config in step.",
         "type": "string",
-        "enum": ["api", "cli"]
+        "enum": [
+          "api",
+          "cli"
+        ]
       },
       "verdictTimeoutSeconds": {
         "description": "Seconds a reflector evaluation may run before the one-shot judge fallback resolves it. Default 300.",
         "type": "number"
+      },
+      "judgeFallbackModels": {
+        "description": "Models tried in order after judgeModel when the Judge call fails on transport (429, timeout, CLI error). Empty (default) means the built-in default judge model is the fallback, so a configured judgeModel that 429s still degrades to a known-good model.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       }
     },
     "type": "object"
