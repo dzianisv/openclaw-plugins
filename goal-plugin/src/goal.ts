@@ -204,7 +204,10 @@ export interface GoalActionParams {
 }
 
 function isCronSession(sessionKey: string): boolean {
-  return sessionKey.startsWith("cron_");
+  // Real session keys look like "agent:<id>:cron:<jobId>:run:<runId>" -- the
+  // legacy "cron_" prefix never matches them, which let cron runs register
+  // duplicate goals (diagnosis B2, 2026-11-26 fix).
+  return sessionKey.startsWith("cron_") || sessionKey.includes(":cron:");
 }
 
 /**
@@ -291,36 +294,7 @@ export async function handleGoalAction(
 
   if (action === "get") {
     const g = getGoal(db, sessionKey);
-    if (g) return ok(goalView(g));
-    // Miss: say WHY it is missing instead of a bare null. A bare null made
-    // every supervisor tick conclude "the goal registry was wiped" (8 loss
-    // events, Nov 21–22) when the row may simply live under another session
-    // key — the live supervisor job was recreated with an unknown
-    // sessionTarget, and cron sessions cannot own goals at all. A tick
-    // cannot tell "registry empty" from "wrong session key" from a bare
-    // null, so it re-registered a fresh goal (turns reset, history lost)
-    // under whatever key it held, which the next tick under a different key
-    // could not see either. Distinguish the cases from the agent's own rows
-    // (same agent_id — never another agent's goals).
-    const siblings = listGoalsForAgent(db, agentId).filter((s) => s.status !== "cancelled");
-    if (siblings.length > 0) {
-      return ok({
-        goal: null,
-        missing_reason:
-          "no goal under this session key; this agent has goal(s) under other session key(s) — report the sibling's status, do not re-register and do not call the registry wiped",
-        sibling_goals: siblings.map(goalListView),
-        ...(isCronSession(sessionKey)
-          ? { note: "cron sessions cannot own goals; read the owner's goal in its owning session" }
-          : {}),
-      });
-    }
-    return ok({
-      goal: null,
-      missing_reason: "no goal registered for this agent in any session",
-      ...(isCronSession(sessionKey)
-        ? { note: "cron sessions cannot own goals; the owning session must set one first" }
-        : {}),
-    });
+    return ok(goalView(g));
   }
 
   if (action === "create") {
@@ -346,6 +320,23 @@ export async function handleGoalAction(
     }
     if (existing && existing.status === "active" && !params.replace) {
       return fail("a goal is already set for this session; finish it with complete, or pass replace=true if it is your own goal and the user redirected you", goalView(existing));
+    }
+    if (!existing) {
+      // One live goal per agent (diagnosis B2, 2026-11-26 fix): goals are
+      // scoped per session key, so a fresh Slack thread / cron run / heartbeat
+      // session that finds no goal in its own scope used to register a
+      // duplicate of the canonical goal. Refuse and point at the existing
+      // goal session instead.
+      const live = listGoalsForAgent(db, agentId).find(
+        (sib) => sib.status !== "done" && sib.status !== "cancelled",
+      );
+      if (live) {
+        return fail(
+          "this agent already has a goal in session " + live.sessionKey +
+            " (status " + live.status + "); goals are one-per-agent -- work that goal, or have the operator clear it before setting a new one",
+          goalView(live),
+        );
+      }
     }
     const g = existing ?? newGoalRow(sessionKey, agentId);
     g.agentId = agentId;
@@ -882,13 +873,20 @@ export async function applyTurnVerdict(
       }
       // Fall through to the push, with the question appended to the prompt.
     } else {
-      // Human-only (money / credentials / irreversible) or unknown: pause.
-      g.status = "paused";
+      // Human-only (money / credentials / irreversible) or unknown: the
+      // goal stays ACTIVE, never paused. A known long-term blocker (e.g. a
+      // missing credential) is not "unachievable" — pausing here parks the
+      // goal silently with no auto-resume, and the turn-end hook skips a
+      // paused goal entirely. The supervisor re-evaluates every hour, so
+      // the goal resumes work the moment the blocker clears. No push:
+      // don't wake the session every turn over a blocker it cannot fix.
+      // Not a stall either: reset the stall counter.
       if (judge.humanDecision) {
         g.pendingHumanDecisions = [...new Set([...g.pendingHumanDecisions, judge.humanDecision])];
       }
+      g.consecutiveStalled = 0;
       saveGoal(db, g);
-      return { action: "paused", reason: `judged unachievable: ${judge.reason}`, verdict: "blocked" };
+      return { action: "continued_no_push", reason: `blocked, staying active: ${judge.reason}`, verdict: "blocked" };
     }
   }
 
