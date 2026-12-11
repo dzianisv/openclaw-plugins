@@ -46,6 +46,7 @@ import {
   buildNudgePrompt,
   checkLinkedWork,
   detectBlockerClaim,
+  type LinkedItemState,
 } from "./nudge.js";
 import { judgeGoal, type JudgeOptions } from "./judge.js";
 import { pushContinuation, type PushOptions, type ScheduleTurnFn } from "./push.js";
@@ -405,8 +406,8 @@ export default definePluginEntry({
     // working agent's own tool call. State shared across this process's
     // plugin registrations lives on globalThis, like the driver locks.
     const reflectorState = ((globalThis as unknown as {
-      __goalReflectorState?: { seeded: Set<string>; dispatching: Set<string>; sweeping: boolean; sweeperStarted: boolean };
-    }).__goalReflectorState ??= { seeded: new Set<string>(), dispatching: new Set<string>(), sweeping: false, sweeperStarted: false });
+      __goalReflectorState?: { seeded: Set<string>; dispatching: Set<string>; sweeping: boolean; sweeperStarted: boolean; lastEvalSig: Map<string, string> };
+    }).__goalReflectorState ??= { seeded: new Set<string>(), dispatching: new Set<string>(), sweeping: false, sweeperStarted: false, lastEvalSig: new Map<string, string>() });
 
     const judgeOptsFor = (agentId: string): JudgeOptions => ({
       agentId,
@@ -419,6 +420,46 @@ export default definePluginEntry({
       timeoutMs: cfg.judgeTimeoutMs,
     });
 
+    /**
+     * No-change gate for turn-end evaluations (2026-12-11: the "nothing
+     * dispatchable" noise). The reflector judged the goal on every turn-end
+     * and appended a near-identical "blocked — Not done — nothing
+     * dispatchable" verdict each time, even when nothing had changed since
+     * the last evaluation; the loop then repeated that verdict to the owner
+     * hourly. A turn-end evaluation whose inputs are identical to the last
+     * dispatched one is skipped entirely — no reflector turn, no judge call,
+     * no verdict, no entry. Wait/complete requests are NEVER gated: an
+     * explicit agent request is always judged. The signature lives only in
+     * memory (a gateway restart costs at most one redundant evaluation).
+     * The response is normalized (URLs, dates, times and long digit runs
+     * such as run ids stripped) so templated no-change tick summaries match;
+     * wording that actually differs still changes the signature.
+     */
+    const normalizeEvalText = (s: string): string =>
+      s
+        .toLowerCase()
+        .replace(/https?:\/\/\S+/g, " ")
+        .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ")
+        .replace(/\b\d{1,2}:\d{2}(:\d{2})?\b/g, " ")
+        .replace(/\b\d{6,}\b/g, " ")
+        .replace(/[^a-z0-9]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const evalSig = (goal: GoalRow, linked: LinkedItemState[], text: string): string =>
+      JSON.stringify({
+        status: goal.status,
+        turns: goal.turnsUsed,
+        waitingOn: goal.waitingOn,
+        waitingUntil: goal.waitingUntil,
+        waitingReason: goal.waitingReason,
+        pendingHuman: goal.pendingHumanDecisions,
+        lastVerdict: goal.lastVerdict,
+        lastReason: goal.lastReason,
+        linked: linked.map((s) => `${s.id}:${s.state}:${s.detail ?? ""}`),
+        text: normalizeEvalText(text),
+      });
+
     /** Send an evaluation of `goal` into the agent's reflector session. */
     const dispatchEval = async (
       goal: GoalRow,
@@ -430,6 +471,18 @@ export default definePluginEntry({
       reflectorState.dispatching.add(goal.sessionKey);
       try {
         const linked = await checkLinkedWork(goal.linkedTaskIds, 30_000);
+        // No-change gate (turn-end only): identical inputs to the last
+        // dispatched evaluation mean the verdict would be identical.
+        // Skipping here sets no pendingEval, so the sweeper has nothing to
+        // re-dispatch and the one-shot fallback never runs.
+        let sig: string | null = null;
+        if (kind === "turn-end") {
+          sig = evalSig(goal, linked, payload.response ?? "");
+          if (reflectorState.lastEvalSig.get(goal.sessionKey) === sig) {
+            log(`reflector: skipping duplicate turn-end eval for ${goal.sessionKey} (inputs unchanged since last eval)`);
+            return false;
+          }
+        }
         const evalId = randomUUID();
         const seeded = !reflectorState.seeded.has(goal.agentId);
         const prompt = buildReflectorPrompt({
@@ -475,6 +528,10 @@ export default definePluginEntry({
           saveGoal(getDb(), curOk);
         }
         reflectorState.seeded.add(goal.agentId);
+        // Record the signature only on a successful dispatch: if the
+        // schedule failed, the eval stays queued for the sweeper and must
+        // be retried, not gated as a duplicate.
+        if (sig !== null) reflectorState.lastEvalSig.set(goal.sessionKey, sig);
         log(`reflector: dispatched ${kind} eval ${evalId} for ${goal.sessionKey} -> ${reflectorSessionKey(goal.agentId)}`);
         return true;
       } catch (err) {
