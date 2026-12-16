@@ -4,7 +4,7 @@
  * Route: `openclaw capability model run --agent <agentId> --model <judgeModel>
  * --prompt <prompt> --json`. A one-shot model turn, not a full agent turn.
  * The judge model is configurable; the built-in default is
- * openrouter/meta/muse-ember-1.1:free (free OpenRouter tier).
+ * openrouter/z-ai/glm-5.3:free (free OpenRouter tier).
  *
  * Fallback chain (2026-11-20): a single-model judge dies on the first 429
  * — on 2026-11-19 the configured judge model (opencode-go/beam-free)

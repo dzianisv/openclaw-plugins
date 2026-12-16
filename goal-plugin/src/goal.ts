@@ -91,9 +91,9 @@ export interface GoalConfig {
 }
 
 export const DEFAULT_CONFIG: GoalConfig = {
-  judgeModel: "openrouter/meta/muse-ember-1.1:free",
+  judgeModel: "openrouter/z-ai/glm-5.3:free",
   // No explicit fallbacks by default: judgeOptsFor substitutes the
-  // built-in default judge model (muse-ember free) as the fallback, so a
+  // built-in default judge model (glm-5.3 free) as the fallback, so a
   // configured judgeModel that 429s still degrades to a known-good model.
   // Nemotron was removed by owner order 2026-12-15; do not re-add.
   judgeFallbackModels: [],
