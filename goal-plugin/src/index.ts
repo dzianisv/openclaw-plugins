@@ -564,6 +564,20 @@ export default definePluginEntry({
         saveGoal(db, goal);
         return;
       }
+      if (!verdict && !pending.awaitingLateUntil) {
+        // The reflector's turn ended with no verdict recorded. Do NOT
+        // synthesize a continue yet: on 2026-12-14 the reflector was
+        // still thinking (model timeout + switch mid-eval), its verdict
+        // call then hit "no evaluation is in flight", and the synthetic
+        // continues charged turns until the goal paused at 20/20. Keep
+        // the eval open for a late verdict; the sweeper finalizes it
+        // as a no-charge transport failure when the grace expires.
+        goal.pendingEval = { ...pending, awaitingLateUntil: Date.now() + 10 * 60_000 };
+        saveGoal(db, goal);
+        log(`reflector: no verdict yet for ${goal.sessionKey} (${kind} eval ${pending.evalId}) — holding eval open 10m for a late verdict`);
+        return;
+      }
+      const synthetic = !verdict;
       const v: ReflectorVerdict = verdict ?? {
         verdict: "continue",
         reason: "reflector returned no verdict — treated as continue (never done, never parked)",
@@ -581,7 +595,10 @@ export default definePluginEntry({
           verdict: v.verdict,
           reason: v.reason,
           parseFailed: false,
-          transportFailed: false,
+          // A synthetic no-verdict continue is a transport failure of
+          // the grading path, not agent progress: it must not charge a
+          // turn or pause the goal at the turn cap (2026-12-14 burn).
+          transportFailed: synthetic,
           blocker: v.blocker,
           humanCategory: v.humanCategory,
           humanDecision: v.humanDecision,
@@ -760,6 +777,14 @@ export default definePluginEntry({
             await applyReflectorOutcome(goal, goal.pendingEval.verdict);
             continue;
           }
+          if (goal.pendingEval?.awaitingLateUntil) {
+            // Reflector ended with no verdict; eval held open for a
+            // late verdict call. Finalize (no-charge) at grace expiry.
+            if (Date.now() > goal.pendingEval.awaitingLateUntil) {
+              await applyReflectorOutcome(goal, null);
+            }
+            continue;
+          }
           if (goal.pendingEval && !goal.pendingEval.verdict && goal.pendingEval.dispatchedAt === 0) {
             // Queued by an instance that could not schedule it: dispatch
             // from here. If this instance cannot either, the eval stays
@@ -811,7 +836,13 @@ export default definePluginEntry({
     /** A reflector session ended a turn: apply the verdicts it recorded for its agent's goals. */
     const handleReflectorEnd = async (reflectorKey: string, agentId: string, event: unknown): Promise<void> => {
       const goals = listGoalsForAgent(getDb(), agentId).filter(
-        (g) => g.pendingEval && g.pendingEval.dispatchedAt > 0 && reflectorSessionKey(g.agentId) === reflectorKey,
+        (g) =>
+          g.pendingEval &&
+          g.pendingEval.dispatchedAt > 0 &&
+          // An eval in late-verdict grace stays open: this reflector
+          // turn ending without a verdict must not finalize it early.
+          !(g.pendingEval.awaitingLateUntil && !g.pendingEval.verdict) &&
+          reflectorSessionKey(g.agentId) === reflectorKey,
       );
       if (goals.length === 0) return;
       const lastText = extractLastAssistantText(readField(event, "messages"));

@@ -91,10 +91,11 @@ export interface GoalConfig {
 }
 
 export const DEFAULT_CONFIG: GoalConfig = {
-  judgeModel: "openrouter/nvidia/nemotron-3.5-super-vl:free",
+  judgeModel: "openrouter/meta/muse-ember-1.1:free",
   // No explicit fallbacks by default: judgeOptsFor substitutes the
-  // built-in default judge model (Super-VL free) as the fallback, so a
+  // built-in default judge model (muse-ember free) as the fallback, so a
   // configured judgeModel that 429s still degrades to a known-good model.
+  // Nemotron was removed by owner order 2026-12-15; do not re-add.
   judgeFallbackModels: [],
   // The Judge is a model call on a loaded VM (~60-70s). The agent_end hook
   // is fire-and-forget, so the Judge may run longer than the ~30s hook
@@ -111,7 +112,7 @@ export const DEFAULT_CONFIG: GoalConfig = {
   nudgeInitialDelaySeconds: 120,
   reflectorEnabled: true,
   pushRoute: "api",
-  verdictTimeoutSeconds: 300,
+  verdictTimeoutSeconds: 900,
   dryRun: false,
 };
 

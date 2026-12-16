@@ -83,6 +83,13 @@ export interface PendingEval {
   /** The turn response being graded (turn-end evals; truncated). */
   response: string;
   verdict?: ReflectorVerdict;
+  /** Set when the reflector's turn ended with no verdict recorded: the
+   * eval stays open until this timestamp so a late verdict call (the
+   * reflector was still thinking, or its model timed out and switched
+   * mid-eval — observed 2026-12-14) is accepted instead of rejected
+   * with "no evaluation is in flight". The sweeper finalizes the eval
+   * as a no-charge transport failure after this time. */
+  awaitingLateUntil?: number;
 }
 
 export interface GoalRow {
