@@ -344,6 +344,16 @@ export default definePluginEntry({
         for (const goal of goals) {
           if (goal.status === "done" || goal.status === "cancelled") continue;
           if (enabledAgents.size > 0 && !enabledAgents.has(goal.agentId)) continue;
+          if (goal.status === "paused" && goal.lastVerdict === "judge_unavailable" && Date.now() - (goal.updatedAt || 0) > 20 * 60_000) {
+            // Judge quota outages are transient (daily free-pool reset).
+            // A pause with no resume path left the goal dead for hours
+            // after the pool recovered (2026-12-17/18). Resume and let
+            // the next turn-end re-grade; repeated outages re-pause.
+            goal.status = "active"; goal.consecutiveTransportFailures = 0;
+            saveGoal(getDb(), goal);
+            log(`goal: auto-resumed ${goal.sessionKey} (judge_unavailable pause older than 20m)`);
+            continue;
+          }
           if (goal.sessionKey.startsWith("cron_")) continue;
           if (isReflectorSession(goal.sessionKey)) continue;
           if (goal.status === "paused") {
@@ -605,7 +615,7 @@ export default definePluginEntry({
           waitForSeconds: v.waitForSeconds,
         };
         const decision = await applyTurnVerdict(db, goal, goal.agentId, pending.response, judge, cfg, makePushOpts());
-        log(`reflector: turn-end verdict applied for ${goal.sessionKey}: ${decision.action} (verdict=${v.verdict}): ${v.reason}`);
+        log(`reflector: turn-end verdict applied for ${goal.sessionKey}: ${decision.action} (verdict=${v.verdict}): ${decision.reason}`);
         return;
       }
       // wait / complete requests.

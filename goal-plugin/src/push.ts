@@ -21,7 +21,7 @@
  * used for the push: it only queues context for the NEXT turn and does
  * not itself start a turn in an idle session. scheduleSessionTurn does.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 
 /**
  * The in-process scheduling surface, injected by the plugin entry from
@@ -76,11 +76,27 @@ export async function pushContinuation(
     if (!opts.scheduleTurn) {
       return { ok: false, detail: "pushRoute=api but scheduleSessionTurn is unavailable in this host" };
     }
+    let detail = "";
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const r = await opts.scheduleTurn({ agentId, sessionKey, message: text });
+        if (r.ok) return { ok: true, detail: r.detail.slice(0, 500) };
+        detail = r.detail;
+      } catch (err) { detail = `scheduleSessionTurn failed: ${err instanceof Error ? err.message : String(err)}`; }
+      if (attempt < 3) await sleep(10_000);
+    }
+    // 2026-12-17: this plugin instance often cannot commit workflow side
+    // effects ("returned no job handle"); eval dispatch survives via the
+    // sweeper but the continuation push had no retry path, so a real
+    // verdict ended as push_failed and Tony never woke. Detached CLI turn
+    // is the fallback; it runs the same session through the gateway.
     try {
-      const r = await opts.scheduleTurn({ agentId, sessionKey, message: text });
-      return { ok: r.ok, detail: r.detail.slice(0, 500) };
+      const cli = opts.cliPath && opts.cliPath !== "openclaw" ? opts.cliPath : "/home/engineer/.local/bin/openclaw";
+      const child = spawn(cli, ["agent","--agent",agentId,"--session-key",sessionKey,"--message",text,"--timeout",String(opts.timeoutSeconds)], { detached: true, stdio: "ignore", env: { ...process.env, HOME: process.env.HOME || "/home/engineer" } });
+      child.unref();
+      return { ok: true, detail: `api push failed (${detail.slice(0,200)}); CLI fallback turn spawned pid=${child.pid}` };
     } catch (err) {
-      return { ok: false, detail: `scheduleSessionTurn failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500) };
+      return { ok: false, detail: `${detail}; CLI fallback failed: ${err instanceof Error ? err.message : String(err)}`.slice(0,500) };
     }
   }
   const maxAttempts = 3;

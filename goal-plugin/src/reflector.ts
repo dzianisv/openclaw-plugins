@@ -128,7 +128,8 @@ export function buildReflectorPrompt(input: {
     "Record the ruling NOW by calling the goal tool exactly once:",
     `goal(action="verdict", target_session_key="${input.targetSessionKey}", eval_id="${input.evalId}", ` +
       'verdict="done|continue|blocked|wait", decision="approve|deny" (requests only), reason="<one or two sentences, citing the evidence>")',
-    "Then end your turn with one plain line restating the verdict + reason (the plugin reads the tool record; the line is the backup channel). Do not do any of the goal's work yourself.",
+    "Then end your turn with ONLY this JSON object as your final line (the backup channel the plugin parses when the tool call is unavailable): " +
+      '{"verdict": "continue", "reason": "<evidence>"} - verdict must be done, continue, blocked, or wait. Do not do the goal work yourself.',
   );
   return lines.join("\n");
 }
@@ -142,7 +143,22 @@ export function parseReflectorVerdict(raw: string): ReflectorVerdict | null {
   const text = (raw || "").trim();
   if (!text) return null;
   const parsed = parseJudgeResponse(text);
-  if (parsed.parseFailed) return null;
+  if (parsed.parseFailed) {
+    // Plain-line backup (2026-12-17): free models often cannot reach the
+    // goal tool (dispatch_action misrouted to exec) but do rule in text,
+    // e.g. "continue — Goal not done: ..." or "done: ...". That is a real
+    // verdict; discarding it paused the goal as judge_unavailable.
+    // Conservative: "done" in plain text is NOT accepted (JSON/tool only),
+    // because a bare word must never close a goal.
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const line of [...lines].reverse()) {
+      const m = line.match(/^(?:verdict\s*[:=]\s*)?\**?(continue|blocked|wait)\**?\s*(?:—|--|-|:|,)\s*(.+)$/i);
+      if (m && m[2].trim().length >= 10) {
+        return { verdict: m[1].toLowerCase() as ReflectorVerdict["verdict"], reason: m[2].trim().slice(0, 1000), decision: undefined, blocker: m[1].toLowerCase() === "blocked" ? "transient" : undefined, humanCategory: undefined, humanDecision: undefined, waitForSeconds: undefined, at: Date.now() };
+      }
+    }
+    return null;
+  }
   let decision: "approve" | "deny" | undefined;
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
