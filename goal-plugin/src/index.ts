@@ -38,6 +38,8 @@ import {
 } from "./registry.js";
 import {
   evaluateTurnEnd, applyTurnVerdict, applyWaitRequest, addGoalEntry,
+  pushOrSchedule, scheduleWake, clearWake, continuationFor, escalationFor,
+  quotaWakeAt, backoffMs,
   setUserGoal, DEFAULT_CONFIG, type GoalConfig, type TurnJudgeResult,
 } from "./goal.js";
 import { PerSessionQueue } from "./turn-end-queue.js";
@@ -49,7 +51,7 @@ import {
   type LinkedItemState,
 } from "./nudge.js";
 import { judgeGoal, type JudgeOptions } from "./judge.js";
-import { pushContinuation, type PushOptions, type ScheduleTurnFn } from "./push.js";
+import { type PushOptions, type ScheduleTurnFn } from "./push.js";
 import {
   reflectorSessionKey, isReflectorSession, buildReflectorPrompt, parseReflectorVerdict,
 } from "./reflector.js";
@@ -71,6 +73,8 @@ interface PluginConfig {
   reflectorEnabled?: boolean;
   pushRoute?: string;
   verdictTimeoutSeconds?: number;
+  minPushIntervalSeconds?: number;
+  idleWakeMinutes?: number;
   dbPath?: string;
   dryRun?: boolean;
 }
@@ -155,6 +159,8 @@ export default definePluginEntry({
       reflectorEnabled: pc.reflectorEnabled !== false,
       pushRoute: pc.pushRoute === "cli" ? "cli" : "api",
       verdictTimeoutSeconds: typeof pc.verdictTimeoutSeconds === "number" && pc.verdictTimeoutSeconds > 0 ? pc.verdictTimeoutSeconds : DEFAULT_CONFIG.verdictTimeoutSeconds,
+      minPushIntervalSeconds: typeof pc.minPushIntervalSeconds === "number" && pc.minPushIntervalSeconds >= 0 ? pc.minPushIntervalSeconds : DEFAULT_CONFIG.minPushIntervalSeconds,
+      idleWakeMinutes: typeof pc.idleWakeMinutes === "number" && pc.idleWakeMinutes > 0 ? pc.idleWakeMinutes : DEFAULT_CONFIG.idleWakeMinutes,
     };
     const enabledAgents = new Set(
       (Array.isArray(pc.enabledAgents) ? pc.enabledAgents : []).filter((a): a is string => typeof a === "string" && !!a.trim()),
@@ -260,7 +266,11 @@ export default definePluginEntry({
     // owning session with the current state. If a goal is parked on
     // subagents and every linked item is terminal, the driver first
     // resumes it (same state transition as the plugin's resume action),
-    // then pushes. Paused goals are left alone — a human paused them.
+    // then pushes. Only a human pause (pausedBy="human") is left alone;
+    // a legacy plugin pause is resumed, because the plugin no longer
+    // pauses goals at all (2026-12-18). There is no external supervisor
+    // cron: this scan, the 20s sweeper and the turn-end hook are the
+    // whole loop, and every stop path leaves a durable wake on the row.
     const driverPushOpts: PushOptions = makePushOpts();
     // This gateway registers the plugin more than once in the same
     // process, so the driver's guards live on globalThis — shared across
@@ -323,18 +333,18 @@ export default definePluginEntry({
           wake: resumed ? "resumed" : mode === "worker-ended" ? "linked-work-terminal" : "periodic",
           rejectedClaim: detectBlockerClaim(current.lastResponseSnippet) || undefined,
         });
-        const result = await pushContinuation(current.agentId, current.sessionKey, prompt, driverPushOpts);
-        if (result.ok) {
-          log(`driver: nudged ${goal.sessionKey} (mode=${mode}, status=${current.status}, turns=${current.turnsUsed}/${current.maxTurns})`);
-        } else {
-          log(`driver: nudge push FAILED for ${goal.sessionKey}: ${result.detail}`);
-        }
+        const result = await pushOrSchedule(getDb(), current, current.agentId, prompt, cfg, driverPushOpts,
+          { reason: `driver nudge (${mode})` });
+        log(`driver: ${result.action} ${goal.sessionKey} (mode=${mode}, status=${current.status}, turns=${current.turnsUsed}/${current.maxTurns}): ${result.reason}`);
       } catch (err) {
         log(`driver: nudge error for ${goal.sessionKey}: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
         nudgeInFlight.delete(goal.sessionKey);
       }
     };
+
+    const isIdle = (goal: GoalRow): boolean =>
+      Date.now() - Math.max(goal.updatedAt || 0, goal.lastPushAt || 0) > cfg.idleWakeMinutes * 60_000;
 
     const scanAllGoals = async (trigger: string): Promise<void> => {
       if (driverLocks.scanning) return;
@@ -344,22 +354,31 @@ export default definePluginEntry({
         for (const goal of goals) {
           if (goal.status === "done" || goal.status === "cancelled") continue;
           if (enabledAgents.size > 0 && !enabledAgents.has(goal.agentId)) continue;
-          if (goal.status === "paused" && goal.lastVerdict === "judge_unavailable" && Date.now() - (goal.updatedAt || 0) > 20 * 60_000) {
-            // Judge quota outages are transient (daily free-pool reset).
-            // A pause with no resume path left the goal dead for hours
-            // after the pool recovered (2026-12-17/18). Resume and let
-            // the next turn-end re-grade; repeated outages re-pause.
-            goal.status = "active"; goal.consecutiveTransportFailures = 0;
-            saveGoal(getDb(), goal);
-            log(`goal: auto-resumed ${goal.sessionKey} (judge_unavailable pause older than 20m)`);
-            continue;
-          }
-          if (goal.sessionKey.startsWith("cron_")) continue;
-          if (isReflectorSession(goal.sessionKey)) continue;
+          if (goal.sessionKey.startsWith("cron_") || isReflectorSession(goal.sessionKey)) continue;
           if (goal.status === "paused") {
-            log(`driver: skipping paused goal in ${goal.sessionKey} (${trigger}) — pause cause: ${(goal.lastReason || "unknown").slice(0, 160)}`);
+            if (goal.pausedBy === "human") {
+              log(`driver: skipping human-paused goal in ${goal.sessionKey} (${trigger})`);
+              continue;
+            }
+            // Legacy plugin pause (stall/budget/judge outage, pre-2026-12-18).
+            // The plugin never pauses now, so resuming is the whole fix.
+            goal.status = "active";
+            goal.consecutiveTransportFailures = 0;
+            saveGoal(getDb(), goal);
+            log(`driver: resumed legacy plugin pause for ${goal.sessionKey}: ${(goal.lastReason || "").slice(0, 160)}`);
+          }
+          if (goal.pendingEval) continue; // the eval (or its timeout) drives next
+          // A future wake owns this goal; a due wake is the sweeper's job.
+          if (goal.nextWakeAt > Date.now()) continue;
+          if (goal.status === "active" && trigger !== "initial" && !isIdle(goal)) {
+            // Mid-turn or just pushed. The turn-end hook reacts the moment
+            // the turn ends; scanning must not queue a second turn.
             continue;
           }
+          // initial = gateway just (re)started: in-flight turns died with
+          // it, so an active goal with no pending eval and no future wake
+          // is stopped by definition and gets pushed now (the minimum
+          // push interval still applies inside pushOrSchedule).
           await nudgeGoal(goal, "periodic");
         }
       } catch {
@@ -475,9 +494,9 @@ export default definePluginEntry({
       goal: GoalRow,
       kind: "turn-end" | "wait" | "complete",
       payload: { response?: string; claim?: string },
-    ): Promise<boolean> => {
-      if (!reflectorActive || !scheduleTurn) return false;
-      if (reflectorState.dispatching.has(goal.sessionKey)) return false;
+    ): Promise<"dispatched" | "queued" | "duplicate" | "unavailable"> => {
+      if (!reflectorActive || !scheduleTurn) return "unavailable";
+      if (reflectorState.dispatching.has(goal.sessionKey)) return "queued";
       reflectorState.dispatching.add(goal.sessionKey);
       try {
         const linked = await checkLinkedWork(goal.linkedTaskIds, 30_000);
@@ -489,8 +508,8 @@ export default definePluginEntry({
         if (kind === "turn-end") {
           sig = evalSig(goal, linked, payload.response ?? "");
           if (reflectorState.lastEvalSig.get(goal.sessionKey) === sig) {
-            log(`reflector: skipping duplicate turn-end eval for ${goal.sessionKey} (inputs unchanged since last eval)`);
-            return false;
+            log(`reflector: duplicate turn-end eval for ${goal.sessionKey} (inputs unchanged since last eval) — caller escalates instead of stopping`);
+            return "duplicate";
           }
         }
         const evalId = randomUUID();
@@ -530,7 +549,7 @@ export default definePluginEntry({
           // row. Dropping the eval here silently downgraded turn-end
           // grading to the one-shot judge (observed 2026-11-19).
           log(`reflector: dispatch queued for ${goal.sessionKey} (kind=${kind}): ${r.detail}`);
-          return false;
+          return "queued";
         }
         const curOk = getGoal(getDb(), goal.sessionKey);
         if (curOk?.pendingEval?.evalId === evalId) {
@@ -543,10 +562,10 @@ export default definePluginEntry({
         // be retried, not gated as a duplicate.
         if (sig !== null) reflectorState.lastEvalSig.set(goal.sessionKey, sig);
         log(`reflector: dispatched ${kind} eval ${evalId} for ${goal.sessionKey} -> ${reflectorSessionKey(goal.agentId)}`);
-        return true;
+        return "dispatched";
       } catch (err) {
         log(`reflector: dispatch error for ${goal.sessionKey}: ${err instanceof Error ? err.message : String(err)}`);
-        return false;
+        return "queued";
       } finally {
         reflectorState.dispatching.delete(goal.sessionKey);
       }
@@ -599,6 +618,11 @@ export default definePluginEntry({
         saveGoal(db, goal);
         if (goal.status !== "active") {
           log(`reflector: turn-end verdict for ${goal.sessionKey} not applied — goal is ${goal.status}`);
+          if (goal.status === "waiting" && !goal.nextWakeAt) {
+            scheduleWake(goal, goal.waitingUntil && goal.waitingOn === "seconds" ? goal.waitingUntil : Date.now() + 30 * 60_000,
+              "wait re-check (verdict arrived while parked)");
+            saveGoal(db, goal);
+          }
           return;
         }
         const judge: TurnJudgeResult = {
@@ -655,8 +679,9 @@ export default definePluginEntry({
         const text =
           `[goal plugin] Your ${kind} request was DENIED by the reflector. ${v.reason}\n` +
           `The goal stays active. Act on the evidence above in this turn — do not re-ask the same ${kind} claim.`;
-        const pushed = await pushContinuation(goal.agentId, goal.sessionKey, text, makePushOpts());
-        if (!pushed.ok) log(`reflector: denial push FAILED for ${goal.sessionKey}: ${pushed.detail}`);
+        const r = await pushOrSchedule(db, goal, goal.agentId, text, cfg, makePushOpts(),
+          { reason: `${kind} denial` });
+        log(`reflector: denial ${r.action} for ${goal.sessionKey}: ${r.reason}`);
       }
     };
 
@@ -822,10 +847,40 @@ export default definePluginEntry({
             continue;
           }
           if (goal.pendingRequest && goal.status === "active") {
-            const dispatched = reflectorActive
+            const d = reflectorActive
               ? await dispatchEval(goal, goal.pendingRequest.kind, { claim: goal.pendingRequest.reason })
-              : false;
-            if (!dispatched) await resolveRequestWithJudge(goal);
+              : "unavailable";
+            if (d === "unavailable") await resolveRequestWithJudge(goal);
+            continue;
+          }
+          if (goal.status === "done" || goal.status === "cancelled" || goal.pausedBy === "human") continue;
+          if (goal.status === "paused") {
+            goal.status = "active"; goal.consecutiveTransportFailures = 0; saveGoal(getDb(), goal);
+            log(`sweeper: resumed legacy plugin pause for ${goal.sessionKey}`);
+          }
+          // Due wake: the decision was made at the event that stopped the
+          // session; this only executes it. Waits resume here too — the
+          // wake is the resume, no external cron involved.
+          if (goal.nextWakeAt && goal.nextWakeAt <= Date.now()) {
+            const prompt = goal.wakePrompt;
+            const reason = goal.wakeReason || "scheduled wake";
+            if (!prompt) {
+              clearWake(goal); saveGoal(getDb(), goal);
+              await nudgeGoal(goal, "periodic"); // fresh state + linked work
+            } else {
+              if (goal.status === "waiting") {
+                goal.status = "active"; goal.waitingOn = ""; goal.waitingReason = ""; goal.waitingUntil = 0;
+              }
+              const r = await pushOrSchedule(getDb(), goal, goal.agentId, prompt, cfg, makePushOpts(), { reason });
+              log(`sweeper: wake ${r.action} for ${goal.sessionKey}: ${r.reason}`);
+            }
+            continue;
+          }
+          // Idle active goal with no eval, no request, no wake: an event
+          // was lost (gateway restart, killed turn, duplicate-eval gate
+          // before 2026-12-18). Push it; the min interval paces repeats.
+          if (goal.status === "active" && !goal.nextWakeAt && isIdle(goal)) {
+            await nudgeGoal(goal, "periodic");
           }
         }
       } catch {
@@ -924,22 +979,57 @@ export default definePluginEntry({
           // (or resolve it with the one-shot judge when the reflector
           // is off). The status flips only on an approving verdict.
           if (goal.pendingRequest && goal.status === "active") {
-            const dispatched = reflectorActive
+            const d = reflectorActive
               ? await dispatchEval(goal, goal.pendingRequest.kind, { claim: goal.pendingRequest.reason })
-              : false;
-            if (!dispatched) await resolveRequestWithJudge(goal);
+              : "unavailable";
+            if (d === "unavailable") await resolveRequestWithJudge(goal);
             return;
           }
-          if (goal.status !== "active") return;
+          if (goal.status === "done" || goal.status === "cancelled" || goal.pausedBy === "human") return;
+          if (goal.status === "paused") { goal.status = "active"; saveGoal(getDb(), goal); }
+          if (goal.status === "waiting") {
+            // A turn ended while parked: make sure the park carries a wake.
+            if (!goal.nextWakeAt) {
+              scheduleWake(goal,
+                goal.waitingOn === "seconds" && goal.waitingUntil ? goal.waitingUntil : Date.now() + 30 * 60_000,
+                `wait on ${goal.waitingOn || "subagents"} re-check`);
+              saveGoal(getDb(), goal);
+            }
+            return;
+          }
           const lastResponse = extractLastAssistantText(readField(event, "messages"));
-          if (!lastResponse.trim()) return;
+          const errText = [readField(event, "error"), readField(event, "errorMessage"), readField(ctx, "error")]
+            .map((v) => (typeof v === "string" ? v : v ? JSON.stringify(v).slice(0, 500) : "")).join(" ");
+          const quotaAt = quotaWakeAt(`${errText} ${lastResponse.slice(0, 500)}`, goal.consecutiveTransportFailures + 1);
+          if (!lastResponse.trim() || quotaAt) {
+            // The turn died (quota 429, transport, empty reply) instead of
+            // finishing. Grading an error message is waste; the goal is
+            // unreached, so schedule the retry — at the daily quota reset
+            // when the error names one, else with backoff. Before
+            // 2026-12-18 this path just returned and the session stayed dead.
+            goal.consecutiveTransportFailures += 1;
+            const r = await pushOrSchedule(getDb(), goal, agentId || goal.agentId, continuationFor(goal), cfg, makePushOpts(), {
+              reason: quotaAt ? `turn died on quota/rate limit (${goal.consecutiveTransportFailures}x)` : `turn ended empty (${goal.consecutiveTransportFailures}x)`,
+              notBefore: quotaAt ?? Date.now() + backoffMs(goal.consecutiveTransportFailures),
+              failureLevel: goal.consecutiveTransportFailures,
+            });
+            log(`turn-end: dead turn for ${sessionKey}: ${r.action}: ${r.reason}`);
+            return;
+          }
           if (reflectorActive) {
-            await dispatchEval(goal, "turn-end", { response: lastResponse });
-            // Dispatched — or queued on the row for the sweeper to
-            // dispatch from a committing instance. Either way the
-            // reflector path owns this evaluation exactly once; the
-            // sweeper's verdict-timeout fallback grades it only if the
-            // reflector never rules.
+            const d = await dispatchEval(goal, "turn-end", { response: lastResponse });
+            if (d === "duplicate") {
+              // No-change gate: re-grading would repeat the verdict, but
+              // stopping is not an option either. Identical inputs ARE a
+              // stall, so escalate the prompt with backoff.
+              goal.consecutiveStalled += 1;
+              const r = await pushOrSchedule(getDb(), goal, agentId || goal.agentId, escalationFor(goal), cfg, makePushOpts(), {
+                reason: `duplicate turn-end inputs (${goal.consecutiveStalled} stalled) — escalation`,
+                notBefore: goal.consecutiveStalled >= cfg.maxStalledTurns
+                  ? Date.now() + backoffMs(goal.consecutiveStalled - cfg.maxStalledTurns + 1) : 0,
+              });
+              log(`turn-end: duplicate inputs for ${sessionKey}: ${r.action}: ${r.reason}`);
+            }
             return;
           }
           const decision = await evaluateTurnEnd(

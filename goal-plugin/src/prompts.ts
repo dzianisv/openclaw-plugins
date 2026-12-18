@@ -154,6 +154,54 @@ export function buildContinuationPrompt(input: {
   return lines.join("\n");
 }
 
+/**
+ * Stall escalation (2026-12-18): a repeated reply no longer pauses the
+ * goal — the prompt changes instead. Level rises with consecutive stalled
+ * turns; every level demands a concrete artifact and forbids the observed
+ * failure modes (yielding to a subagent that is not running, restating the
+ * plan, a status summary).
+ */
+export function buildEscalationPrompt(input: {
+  goal: string;
+  acceptanceCriteria?: string;
+  verification?: string;
+  stalledTurns: number;
+  lastReason?: string;
+  pendingHumanDecisions?: string[];
+}): string {
+  const level = input.stalledTurns >= 5 ? 3 : input.stalledTurns >= 3 ? 2 : 1;
+  const lines: string[] = [
+    `[goal plugin] STALL ESCALATION level ${level}: your last ${input.stalledTurns} turn(s) repeated the same reply and the goal did not move. This turn must be different in kind, not in wording.`,
+    `Goal: ${input.goal}`,
+  ];
+  if (input.acceptanceCriteria?.trim()) lines.push(`Acceptance criteria: ${input.acceptanceCriteria.trim()}`);
+  if (input.verification?.trim()) lines.push(`Verification: ${input.verification.trim()}`);
+  if (input.lastReason?.trim()) lines.push(`Last verdict: ${truncate(input.lastReason.trim(), 500)}`);
+  lines.push(
+    "Hard rules for this turn: (1) Do NOT yield to, wait on, or claim a running subagent unless your own tool output in THIS turn proves it is running — a subagent you remember dispatching is not evidence. " +
+    "(2) Verify the real top unfinished task from GitHub Issues live (gh, board labels, recent updates), not from your own earlier text or the reflector's. " +
+    "(3) End the turn with ONE concrete artifact: a PR or commit link, a merged change with live readback, or an issue comment carrying exact blocker evidence (log, run id, file:line). A status summary, a plan, or 'waiting' without that artifact is a failed turn.",
+  );
+  if (level >= 2) {
+    lines.push(
+      "Strategy change required: whatever approach produced the repeated reply is banned this turn. Cut the task smaller — pick the smallest verifiable step of the top issue, do it yourself in this session instead of dispatching it, and verify it live before you reply.",
+    );
+  }
+  if (level >= 3) {
+    lines.push(
+      "You have stalled repeatedly, so assume your working picture is wrong. Re-read the top issue and the live system state from scratch, name in one line what was wrong in the old picture, then act on the corrected picture and produce the artifact above.",
+    );
+  }
+  if (input.pendingHumanDecisions && input.pendingHumanDecisions.length > 0) {
+    lines.push(
+      "Waiting on the user (recorded — do not ask again, work around them):\n" +
+        input.pendingHumanDecisions.map((q) => `- ${q}`).join("\n"),
+    );
+  }
+  lines.push("This is a self-wake, not a user message. Never post a nothing-changed status.");
+  return lines.join("\n");
+}
+
 /** The tool description — the GOAL_TOOL_GUIDANCE the agent sees (adapted from Hermes prompt_builder.py:240). */
 export const GOAL_TOOL_DESCRIPTION =
   "Your session goal: one durable objective this conversation is working toward, judged " +

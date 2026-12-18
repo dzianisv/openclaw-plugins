@@ -49,7 +49,7 @@ import {
 } from "./registry.js";
 import { judgeGoal, type JudgeOptions } from "./judge.js";
 import { pushContinuation, type PushOptions } from "./push.js";
-import { buildContinuationPrompt } from "./prompts.js";
+import { buildContinuationPrompt, buildEscalationPrompt } from "./prompts.js";
 import { isReflectorSession } from "./reflector.js";
 
 export const MIN_OBJECTIVE_CHARS = 12;
@@ -87,6 +87,16 @@ export interface GoalConfig {
   pushRoute: "api" | "cli";
   /** Seconds a reflector evaluation may run before the one-shot judge fallback resolves it. */
   verdictTimeoutSeconds: number;
+  /** Minimum seconds between plugin pushes into one session. The decision
+   * to continue is still made instantly at turn-end; a push that would land
+   * sooner becomes a durable scheduled wake instead. This is what stops a
+   * fast yield/reflector cycle from burning a daily free quota in minutes
+   * (2026-12-17: ~1 cycle/min, 1,000 req/day gone in ~30 min). */
+  minPushIntervalSeconds: number;
+  /** An active goal with no turn, no pending eval and no scheduled wake for
+   * this long is idle (gateway restart, killed turn, lost event) and gets
+   * pushed by the in-plugin sweeper. */
+  idleWakeMinutes: number;
   dryRun: boolean;
 }
 
@@ -113,6 +123,8 @@ export const DEFAULT_CONFIG: GoalConfig = {
   reflectorEnabled: true,
   pushRoute: "api",
   verdictTimeoutSeconds: 900,
+  minPushIntervalSeconds: 600,
+  idleWakeMinutes: 45,
   dryRun: false,
 };
 
@@ -204,6 +216,8 @@ export interface GoalActionParams {
   wait_for_seconds?: number;
 }
 
+function clearWakeFields(g: GoalRow): void { g.nextWakeAt = 0; g.wakePrompt = ""; g.wakeReason = ""; }
+
 function isCronSession(sessionKey: string): boolean {
   // Real session keys look like "agent:<id>:cron:<jobId>:run:<runId>" -- the
   // legacy "cron_" prefix never matches them, which let cron runs register
@@ -243,6 +257,8 @@ export function setUserGoal(
   g.waitingReason = "";
   g.waitingUntil = 0;
   g.pendingHumanDecisions = [];
+  g.pausedBy = "";
+  clearWakeFields(g);
   g.revision += 1;
   saveGoal(db, g);
   return g;
@@ -268,6 +284,16 @@ export function applyWaitRequest(g: GoalRow, req: PendingRequest): void {
   } else {
     g.waitingReason = req.reason || "waiting on delegated subagents";
   }
+  // Every wait carries its own wake (2026-12-18): a parked goal must never
+  // depend on an external cron to be looked at again. Worker-end events and
+  // linked-work checks can still resume it sooner.
+  const now = Date.now();
+  g.nextWakeAt =
+    req.on === "seconds" ? g.waitingUntil
+    : req.on === "user" ? now + 6 * 3600_000
+    : now + 30 * 60_000;
+  g.wakeReason = `wait on ${req.on || "subagents"} re-check`;
+  g.wakePrompt = "";
 }
 
 /** Append an audit entry to a goal row. Caller saves. */
@@ -522,6 +548,9 @@ export async function handleGoalAction(
     if (g.status !== "waiting" && g.status !== "paused") {
       return fail(`goal is ${g.status}, not waiting/paused — nothing to resume`, goalView(g));
     }
+    if (g.pausedBy === "human") {
+      return fail("a human paused this goal; only a human resumes it (goal-admin resume)", goalView(g));
+    }
     g.status = "active";
     g.waitingOn = "";
     g.waitingReason = "";
@@ -724,7 +753,7 @@ export function normalizeSnippet(response: string): string {
 }
 
 export interface TurnEndDecision {
-  action: "skipped" | "done" | "paused" | "waiting" | "pushed" | "push_failed" | "continued_no_push";
+  action: "skipped" | "done" | "paused" | "waiting" | "pushed" | "wake_scheduled" | "push_failed" | "continued_no_push";
   reason: string;
   verdict?: string;
 }
@@ -764,7 +793,14 @@ export async function evaluateTurnEnd(
   let g = getGoal(db, sessionKey);
   if (!g) return { action: "skipped", reason: "no goal for this session" };
   if (g.status === "done" || g.status === "cancelled") return { action: "skipped", reason: `goal ${g.status}` };
-  if (g.status === "paused") return { action: "skipped", reason: "goal paused" };
+  if (g.status === "paused") {
+    if (g.pausedBy === "human") return { action: "skipped", reason: "goal paused by a human" };
+    // Legacy plugin pause (pre-2026-12-18 stall/budget/outage pause): the
+    // plugin no longer pauses goals, so nothing human is being respected
+    // here. Resume and grade this turn.
+    g.status = "active";
+    saveGoal(db, g);
+  }
   if (g.status === "waiting") {
     // A seconds-wait whose timer elapsed resumes on the next turn-end.
     if (g.waitingOn === "seconds" && g.waitingUntil > 0 && Date.now() >= g.waitingUntil) {
@@ -814,12 +850,138 @@ export async function evaluateTurnEnd(
 }
 
 /**
+ * Durable wakes + backoff (2026-12-18, Den's order: "the plugin must react
+ * instantly; if a session stopped, the plugin checks why, and if the goal
+ * is not reached the session must not stay stopped").
+ *
+ * The decision is always made at the event (turn-end, worker-end, verdict).
+ * When pushing right now would be wrong — the session was just pushed, the
+ * agent is stalling, the model quota is dead until its daily reset, a wait
+ * has not expired, a push just failed — the decision is stored ON THE ROW
+ * as nextWakeAt + wakePrompt, and the in-plugin sweeper fires it when due.
+ * Nothing here needs an external supervisor cron, and a gateway restart
+ * cannot lose a scheduled wake.
+ *
+ * The plugin never pauses a goal. Stall, budget, judge outage and parse
+ * failures used to pause (the 2026-12-17 stall-pause sat dead until a human
+ * resumed it); now they escalate the prompt and back off the timing. The
+ * only pause that stays paused is one a human asked for
+ * (pausedBy="human", goal-admin pause).
+ */
+export const BACKOFF_MINUTES = [10, 20, 40, 60, 120];
+
+export function backoffMs(level: number): number {
+  const i = Math.min(Math.max(level - 1, 0), BACKOFF_MINUTES.length - 1);
+  return BACKOFF_MINUTES[i] * 60_000;
+}
+
+/** Daily free-quota 429 (OpenRouter resets 00:00 UTC) vs a transient 429. */
+export function quotaWakeAt(text: string, level: number): number | null {
+  const t = text || "";
+  if (/free-models-per-day|per-day|daily.*(quota|limit)|quota.*(exhaust|exceeded)/i.test(t)) {
+    const d = new Date();
+    const reset = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 5);
+    return reset;
+  }
+  if (/\b429\b|rate.?limit|too many requests|AI service needs a short break/i.test(t)) {
+    return Date.now() + Math.max(30 * 60_000, backoffMs(level));
+  }
+  return null;
+}
+
+export function scheduleWake(g: GoalRow, at: number, reason: string, prompt = ""): void {
+  g.nextWakeAt = at;
+  g.wakeReason = reason;
+  g.wakePrompt = prompt;
+}
+
+export function clearWake(g: GoalRow): void {
+  g.nextWakeAt = 0;
+  g.wakeReason = "";
+  g.wakePrompt = "";
+}
+
+export function continuationFor(g: GoalRow): string {
+  return buildContinuationPrompt({
+    goal: g.goal,
+    acceptanceCriteria: g.acceptanceCriteria,
+    verification: g.verification,
+    subgoals: g.subgoals,
+    pendingHumanDecisions: g.pendingHumanDecisions,
+  });
+}
+
+export function escalationFor(g: GoalRow): string {
+  return buildEscalationPrompt({
+    goal: g.goal,
+    acceptanceCriteria: g.acceptanceCriteria,
+    verification: g.verification,
+    stalledTurns: Math.max(g.consecutiveStalled, 1),
+    lastReason: g.lastReason,
+    pendingHumanDecisions: g.pendingHumanDecisions,
+  });
+}
+
+/**
+ * Push now, or store a durable wake. Every plugin push goes through here,
+ * so the minimum push interval and the push-failure retry apply uniformly
+ * (continuations, nudges, denials, due wakes). A failed push is never a
+ * dead end: it reschedules itself with backoff.
+ */
+export async function pushOrSchedule(
+  db: DatabaseSync,
+  g: GoalRow,
+  agentId: string,
+  prompt: string,
+  cfg: GoalConfig,
+  pushOpts: PushOptions,
+  opts: { reason: string; notBefore?: number; failureLevel?: number },
+): Promise<TurnEndDecision> {
+  const now = Date.now();
+  const earliest = Math.max(
+    opts.notBefore ?? 0,
+    g.lastPushAt ? g.lastPushAt + cfg.minPushIntervalSeconds * 1000 : 0,
+  );
+  if (earliest > now + 5_000) {
+    scheduleWake(g, earliest, opts.reason, prompt);
+    saveGoal(db, g);
+    return {
+      action: "wake_scheduled",
+      reason: `${opts.reason} — wake scheduled in ${Math.round((earliest - now) / 60_000)}m (backoff/min push interval)`,
+    };
+  }
+  clearWake(g);
+  saveGoal(db, g);
+  if (cfg.dryRun) return { action: "pushed", reason: `DRY RUN — would push (${opts.reason})` };
+  const pushed = await pushContinuation(agentId, g.sessionKey, prompt, pushOpts);
+  // Re-read: the push can take a while and another path may have updated
+  // the row (pending eval, wait request). Never write a stale row back.
+  const fresh = getGoal(db, g.sessionKey) ?? g;
+  if (pushed.ok) {
+    fresh.lastPushAt = Date.now();
+    saveGoal(db, fresh);
+    return { action: "pushed", reason: opts.reason };
+  }
+  const retryAt = Date.now() + backoffMs(opts.failureLevel ?? 1);
+  if (fresh.status !== "done" && fresh.status !== "cancelled" && fresh.pausedBy !== "human") {
+    scheduleWake(fresh, retryAt, `push retry after failure: ${opts.reason}`, prompt);
+    saveGoal(db, fresh);
+  }
+  return {
+    action: "push_failed",
+    reason: `push failed (${pushed.detail}) — retry wake scheduled in ${Math.round((retryAt - Date.now()) / 60_000)}m`,
+  };
+}
+
+/**
  * Apply a turn-end verdict to the goal row (the post-judge half of
  * evaluateTurnEnd, extracted so the reflector path applies verdicts
- * through exactly the same code): transport-failure accounting, wait /
- * blocked / done transitions, parse-failure and stall limits, the turn
- * budget, and the continuation push. `g` must be the fresh registry row;
+ * through exactly the same code). `g` must be the fresh registry row;
  * the caller owns gating (status / revision / pending-eval checks).
+ *
+ * Every outcome except DONE leaves the session with either a pushed turn
+ * or a durable wake. There is no path here that stops a goal and walks
+ * away.
  */
 export async function applyTurnVerdict(
   db: DatabaseSync,
@@ -830,28 +992,36 @@ export async function applyTurnVerdict(
   cfg: GoalConfig,
   pushOpts: PushOptions,
 ): Promise<TurnEndDecision> {
-  const sessionKey = g.sessionKey;
   if (judge.transportFailed) {
-    // The judge being unreachable says nothing about the goal — but unlike
-    // Hermes (which never pauses), after N consecutive outages we pause and
-    // surface it as a blocker (bug-3 fix). Never run an unaudited goal forever.
+    // The judge being unreachable says nothing about the goal. It used to
+    // pause after N outages; a quota outage then needed a human (or a
+    // crutch cron) to resume. Now: no turn charged, and a wake at the
+    // quota reset when the failure names a daily cap, else exponential
+    // backoff. The woken turn re-grades itself at its own turn-end.
     g.consecutiveTransportFailures += 1;
-    g.turnsUsed = Math.max(0, g.turnsUsed - 1); // the turn is not charged to the goal
+    g.turnsUsed = Math.max(0, g.turnsUsed - 1);
     g.lastVerdict = "judge_unavailable";
     g.lastReason = judge.reason;
-    saveGoal(db, g);
-    if (g.consecutiveTransportFailures >= cfg.maxJudgeOutages) {
-      g.status = "paused";
-      g.lastReason = `goal judge unreachable ${g.consecutiveTransportFailures} turns in a row (${judge.reason}) — goal paused, not running unaudited`;
-      saveGoal(db, g);
-      return { action: "paused", reason: g.lastReason, verdict: "judge_unavailable" };
-    }
-    return { action: "continued_no_push", reason: `judge unavailable (${g.consecutiveTransportFailures}x); no push without a verdict`, verdict: "judge_unavailable" };
+    const wakeAt = quotaWakeAt(judge.reason, g.consecutiveTransportFailures)
+      ?? Date.now() + backoffMs(g.consecutiveTransportFailures);
+    return {
+      ...(await pushOrSchedule(db, g, agentId,
+        `${continuationFor(g)}\n\n[goal plugin] The previous turn could not be graded (judge unavailable ${g.consecutiveTransportFailures}x). Do the work; this turn will be graded at its end.`,
+        cfg, pushOpts, { reason: `judge unavailable (${g.consecutiveTransportFailures}x): ${judge.reason}`, notBefore: wakeAt, failureLevel: g.consecutiveTransportFailures })),
+      verdict: "judge_unavailable",
+    };
   }
   g.consecutiveTransportFailures = 0;
   g.lastVerdict = judge.verdict;
   g.lastReason = judge.reason;
   g.consecutiveParseFailures = judge.parseFailed ? g.consecutiveParseFailures + 1 : 0;
+
+  if (judge.verdict === "done") {
+    g.status = "done";
+    clearWake(g);
+    saveGoal(db, g);
+    return { action: "done", reason: judge.reason, verdict: "done" };
+  }
 
   if (judge.verdict === "wait") {
     const secs = judge.waitForSeconds && judge.waitForSeconds > 0 ? judge.waitForSeconds : 600;
@@ -859,85 +1029,80 @@ export async function applyTurnVerdict(
     g.waitingOn = "seconds";
     g.waitingUntil = Date.now() + secs * 1000;
     g.waitingReason = judge.reason || `waiting ${secs}s`;
+    // The wake IS the resume: the sweeper flips it active and pushes at
+    // expiry, even if the session never ends another turn.
+    scheduleWake(g, g.waitingUntil, `timed wait expired (${secs}s)`);
     saveGoal(db, g);
     return { action: "waiting", reason: g.lastReason, verdict: "wait" };
   }
 
   if (judge.verdict === "blocked") {
     const blocker = judge.blocker || "unknown";
-    if (blocker === "transient") {
-      // Transient blocks are retried: continue (fall through to the push).
-    } else if (blocker === "human_only" && judge.humanCategory === "reversible_choice") {
-      // A reversible choice is the agent's to make: decide, note, proceed.
-      if (judge.humanDecision) {
-        g.pendingHumanDecisions = [...new Set([...g.pendingHumanDecisions, judge.humanDecision])];
-      }
-      // Fall through to the push, with the question appended to the prompt.
-    } else {
-      // Human-only (money / credentials / irreversible) or unknown: the
-      // goal stays ACTIVE, never paused. A known long-term blocker (e.g. a
-      // missing credential) is not "unachievable" — pausing here parks the
-      // goal silently with no auto-resume, and the turn-end hook skips a
-      // paused goal entirely. The supervisor re-evaluates every hour, so
-      // the goal resumes work the moment the blocker clears. No push:
-      // don't wake the session every turn over a blocker it cannot fix.
-      // Not a stall either: reset the stall counter.
+    if (blocker !== "transient" && !(blocker === "human_only" && judge.humanCategory === "reversible_choice")) {
+      // Human-only or unknown: stays ACTIVE (2026-12-10), and since
+      // 2026-12-18 it also carries a wake. "No push" used to mean the
+      // hourly supervisor was the only thing that ever looked again.
       if (judge.humanDecision) {
         g.pendingHumanDecisions = [...new Set([...g.pendingHumanDecisions, judge.humanDecision])];
       }
       g.consecutiveStalled = 0;
-      saveGoal(db, g);
-      return { action: "continued_no_push", reason: `blocked, staying active: ${judge.reason}`, verdict: "blocked" };
+      return {
+        ...(await pushOrSchedule(db, g, agentId,
+          `${continuationFor(g)}\n\n[goal plugin] Last verdict: blocked — ${judge.reason}\nRe-check that blocker with live evidence first. If it still holds, do not stop: pick the next unblocked item toward the goal and produce a concrete artifact for it (PR/commit link or an issue comment with exact evidence).`,
+          cfg, pushOpts, { reason: `blocked re-check: ${judge.reason}`, notBefore: Date.now() + 60 * 60_000 })),
+        verdict: "blocked",
+      };
     }
-  }
-
-  if (judge.verdict === "done") {
-    g.status = "done";
-    saveGoal(db, g);
-    return { action: "done", reason: judge.reason, verdict: "done" };
+    if (judge.humanDecision) {
+      g.pendingHumanDecisions = [...new Set([...g.pendingHumanDecisions, judge.humanDecision])];
+    }
+    // Transient / reversible choice: fall through to the push.
   }
 
   if (g.consecutiveParseFailures >= cfg.maxParseFailures) {
-    g.status = "paused";
-    saveGoal(db, g);
-    return { action: "paused", reason: `judge model returned unparseable output ${g.consecutiveParseFailures} turns in a row`, verdict: judge.verdict };
+    return {
+      ...(await pushOrSchedule(db, g, agentId, continuationFor(g), cfg, pushOpts, {
+        reason: `judge output unparseable ${g.consecutiveParseFailures}x — continuing unaudited this once, next turn re-grades`,
+        notBefore: Date.now() + backoffMs(g.consecutiveParseFailures),
+      })),
+      verdict: judge.verdict,
+    };
   }
 
-  // Stall check: N judged turns in a row whose reply repeats the previous one.
+  // Stall: repeated replies change the prompt and the timing, never the
+  // status. Escalation starts at the second repeat; from maxStalledTurns
+  // the wake backs off (10m → 20m → 40m → 60m → 120m) so a stuck agent
+  // cannot burn the shared daily quota.
   const snippet = normalizeSnippet(response);
   const same = Boolean(g.lastResponseSnippet) && responseSimilarity(g.lastResponseSnippet, snippet) >= 0.85;
   g.consecutiveStalled = same ? g.consecutiveStalled + 1 : 0;
   g.lastResponseSnippet = snippet;
-  if (g.consecutiveStalled >= cfg.maxStalledTurns) {
-    g.status = "paused";
-    saveGoal(db, g);
-    return { action: "paused", reason: `no progress for ${g.consecutiveStalled} turns in a row`, verdict: judge.verdict };
-  }
 
-  // Turn budget.
+  // Turn budget: a budget is a pacing device, not a stop order. Den's
+  // rule is that an unreached goal keeps the session working, so the
+  // budget extends itself, the extension is recorded, and the prompt
+  // demands a corrected picture before more turns are spent.
+  let budgetNote = "";
   if (g.turnsUsed >= g.maxTurns) {
-    g.status = "paused";
-    saveGoal(db, g);
-    return { action: "paused", reason: `turn budget exhausted (${g.turnsUsed}/${g.maxTurns})`, verdict: judge.verdict };
+    const old = g.maxTurns;
+    g.maxTurns += Math.max(cfg.defaultMaxTurns, 20);
+    addGoalEntry(g, "turn budget auto-extended",
+      `Budget ${old} reached with the goal unreached; extended to ${g.maxTurns} by the plugin (2026-12-18: an unreached goal does not stay stopped).`);
+    budgetNote = `\n\n[goal plugin] You used the whole turn budget (${old}) without reaching the goal. Before spending more turns, re-read the live state from GitHub Issues and the running system, name what your old picture got wrong, then act.`;
   }
 
-  // Push: the goal is not reached, the agent should keep going. The push
-  // IS the wake — a continuation prompt into the idle session.
   g.turnsUsed += 1;
-  saveGoal(db, g);
-  const prompt = buildContinuationPrompt({
-    goal: g.goal,
-    acceptanceCriteria: g.acceptanceCriteria,
-    verification: g.verification,
-    subgoals: g.subgoals,
-    pendingHumanDecisions: g.pendingHumanDecisions,
-  });
-  if (cfg.dryRun) {
-    return { action: "pushed", reason: `DRY RUN — would push (${judge.reason})`, verdict: judge.verdict };
-  }
-  const pushed = await pushContinuation(agentId, sessionKey, prompt, pushOpts);
-  if (!pushed.ok) {
-    return { action: "push_failed", reason: `push failed: ${pushed.detail}`, verdict: judge.verdict };
-  }
-  return { action: "pushed", reason: judge.reason, verdict: judge.verdict };
+  const stalled = g.consecutiveStalled;
+  const prompt = (stalled >= 2 || budgetNote ? escalationFor(g) : continuationFor(g)) + budgetNote;
+  const notBefore = stalled >= cfg.maxStalledTurns
+    ? Date.now() + backoffMs(stalled - cfg.maxStalledTurns + 1)
+    : budgetNote ? Date.now() + 10 * 60_000 : 0;
+  return {
+    ...(await pushOrSchedule(db, g, agentId, prompt, cfg, pushOpts, {
+      reason: stalled >= 2 ? `stall escalation (${stalled} repeated turns): ${judge.reason}` : judge.reason,
+      notBefore,
+      failureLevel: Math.max(stalled, 1),
+    })),
+    verdict: judge.verdict,
+  };
 }

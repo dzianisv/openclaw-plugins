@@ -47,15 +47,15 @@
         "type": "number"
       },
       "maxJudgeOutages": {
-        "description": "Consecutive judge outages before the goal pauses. Default 3.",
+        "description": "Legacy: judge outages now back off to a scheduled wake and never pause.",
         "type": "number"
       },
       "maxParseFailures": {
-        "description": "Consecutive unparseable judge outputs before the goal pauses. Default 3.",
+        "description": "Unparseable judge outputs before the continuation backs off. Never pauses. Default 3.",
         "type": "number"
       },
       "maxStalledTurns": {
-        "description": "Consecutive no-progress turns before the goal pauses. Default 5.",
+        "description": "Repeated replies before stall backoff starts (escalation prompt starts earlier). Never pauses. Default 5.",
         "type": "number"
       },
       "pushTimeoutSeconds": {
@@ -83,12 +83,25 @@
       "pushRoute": {
         "description": "How pushes (continuations, nudges, denials) reach a session: 'api' = api.session.workflow.scheduleSessionTurn (in-process, gateway Cron owns the turn); 'cli' = the openclaw agent subprocess. Default 'api'.",
         "type": "string",
-        "enum": ["api", "cli"]
+        "enum": [
+          "api",
+          "cli"
+        ]
       },
       "verdictTimeoutSeconds": {
         "description": "Seconds a reflector evaluation may run before the one-shot judge fallback resolves it. Default 300.",
         "type": "number",
         "minimum": 30
+      },
+      "minPushIntervalSeconds": {
+        "description": "Minimum seconds between plugin pushes into one session; sooner pushes become durable scheduled wakes. Default 600.",
+        "type": "number",
+        "minimum": 0
+      },
+      "idleWakeMinutes": {
+        "description": "Minutes an active goal may sit with no turn/eval/wake before the sweeper pushes it. Default 45.",
+        "type": "number",
+        "minimum": 1
       }
     },
     "type": "object"

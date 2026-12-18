@@ -26,6 +26,8 @@ function usage() {
   console.log("  goal-admin.mjs list");
   console.log("  goal-admin.mjs search <query>");
   console.log("  goal-admin.mjs clear <sessionKey>");
+  console.log("  goal-admin.mjs pause <sessionKey> [reason]   # the ONLY pause that stays paused");
+  console.log("  goal-admin.mjs resume <sessionKey>");
   process.exit(2);
 }
 
@@ -66,6 +68,25 @@ if (cmd === "set-user-goal") {
   g.status = "cancelled";
   saveGoal(db, g);
   console.log(JSON.stringify({ cleared: true, sessionKey }));
+} else if (cmd === "pause") {
+  const [sessionKey, ...why] = rest;
+  if (!sessionKey) usage();
+  const g = getGoal(db, sessionKey);
+  if (!g) { console.log(JSON.stringify({ paused: false, goal: null })); process.exit(0); }
+  g.status = "paused"; g.pausedBy = "human";
+  g.nextWakeAt = 0; g.wakePrompt = ""; g.wakeReason = "";
+  if (why.length) g.lastReason = why.join(" ");
+  saveGoal(db, g);
+  console.log(JSON.stringify({ paused: true, by: "human", sessionKey }));
+} else if (cmd === "resume") {
+  const [sessionKey] = rest;
+  if (!sessionKey) usage();
+  const g = getGoal(db, sessionKey);
+  if (!g) { console.log(JSON.stringify({ resumed: false, goal: null })); process.exit(0); }
+  g.status = "active"; g.pausedBy = ""; g.consecutiveStalled = 0; g.consecutiveTransportFailures = 0;
+  g.nextWakeAt = Date.now(); g.wakeReason = "human resume"; g.wakePrompt = "";
+  saveGoal(db, g);
+  console.log(JSON.stringify({ resumed: true, sessionKey }));
 } else {
   usage();
 }

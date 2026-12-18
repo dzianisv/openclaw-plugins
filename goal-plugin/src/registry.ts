@@ -127,6 +127,18 @@ export interface GoalRow {
   pendingEval: PendingEval | null;
   /** The last reflector denial (kind + reason), quoted back by nudges. */
   lastDenial: string;
+  /** Durable scheduled wake (2026-12-18): the plugin itself decided at a
+   * turn-end that this session must be pushed again at this time (backoff,
+   * expired wait, quota reset, push retry). Persisted so a gateway restart
+   * cannot lose it; the in-plugin sweeper fires it. 0 = none. */
+  nextWakeAt: number;
+  wakePrompt: string;
+  wakeReason: string;
+  /** Last successful plugin push; enforces the minimum push interval. */
+  lastPushAt: number;
+  /** "human" only when an operator paused the goal (goal-admin pause).
+   * The plugin never sets it, and only a human pause stays paused. */
+  pausedBy: string;
   revision: number;
 }
 
@@ -162,6 +174,11 @@ CREATE TABLE IF NOT EXISTS goals (
   pending_request TEXT NOT NULL DEFAULT '',
   pending_eval TEXT NOT NULL DEFAULT '',
   last_denial TEXT NOT NULL DEFAULT '',
+  next_wake_at INTEGER NOT NULL DEFAULT 0,
+  wake_prompt TEXT NOT NULL DEFAULT '',
+  wake_reason TEXT NOT NULL DEFAULT '',
+  last_push_at INTEGER NOT NULL DEFAULT 0,
+  paused_by TEXT NOT NULL DEFAULT '',
   revision INTEGER NOT NULL DEFAULT 1
 );
 `;
@@ -236,6 +253,11 @@ function rowFromDb(r: Record<string, unknown>): GoalRow {
     pendingRequest: parseJsonObject<PendingRequest>(String(r.pending_request ?? "")),
     pendingEval: parseJsonObject<PendingEval>(String(r.pending_eval ?? "")),
     lastDenial: String(r.last_denial ?? ""),
+    nextWakeAt: Number(r.next_wake_at ?? 0),
+    wakePrompt: String(r.wake_prompt ?? ""),
+    wakeReason: String(r.wake_reason ?? ""),
+    lastPushAt: Number(r.last_push_at ?? 0),
+    pausedBy: String(r.paused_by ?? ""),
     revision: Number(r.revision ?? 1),
   };
 }
@@ -257,6 +279,16 @@ export function openRegistry(dbPath: string): DatabaseSync {
       db.exec(`ALTER TABLE goals ADD COLUMN ${col} TEXT NOT NULL DEFAULT ''`);
     }
   }
+  // Migration: durable wakes + human-only pause (2026-12-18).
+  for (const [col, ddl] of [
+    ["next_wake_at", "INTEGER NOT NULL DEFAULT 0"],
+    ["wake_prompt", "TEXT NOT NULL DEFAULT ''"],
+    ["wake_reason", "TEXT NOT NULL DEFAULT ''"],
+    ["last_push_at", "INTEGER NOT NULL DEFAULT 0"],
+    ["paused_by", "TEXT NOT NULL DEFAULT ''"],
+  ]) {
+    if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE goals ADD COLUMN ${col} ${ddl}`);
+  }
   return db;
 }
 
@@ -277,9 +309,10 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
       created_at, updated_at, last_verdict, last_reason, last_response_snippet,
       consecutive_stalled, consecutive_transport_failures, consecutive_parse_failures,
       judge_outage_alerted, waiting_on, waiting_reason, waiting_until,
-      pending_human_decisions, pending_request, pending_eval, last_denial, revision
+      pending_human_decisions, pending_request, pending_eval, last_denial,
+      next_wake_at, wake_prompt, wake_reason, last_push_at, paused_by, revision
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     )
     ON CONFLICT(session_key) DO UPDATE SET
       agent_id=excluded.agent_id, goal=excluded.goal,
@@ -299,7 +332,9 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
       pending_human_decisions=excluded.pending_human_decisions,
       pending_request=excluded.pending_request, pending_eval=excluded.pending_eval,
       last_denial=excluded.last_denial,
-      revision=excluded.revision`,
+      next_wake_at=excluded.next_wake_at, wake_prompt=excluded.wake_prompt,
+      wake_reason=excluded.wake_reason, last_push_at=excluded.last_push_at,
+      paused_by=excluded.paused_by, revision=excluded.revision`,
   ).run(
     g.sessionKey, g.agentId, g.goal, g.acceptanceCriteria, g.verification, g.userAsk,
     g.status, g.source, JSON.stringify(g.linkedTaskIds), JSON.stringify(g.subgoals),
@@ -310,7 +345,7 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
     JSON.stringify(g.pendingHumanDecisions),
     g.pendingRequest ? JSON.stringify(g.pendingRequest) : "",
     g.pendingEval ? JSON.stringify(g.pendingEval) : "",
-    g.lastDenial, g.revision,
+    g.lastDenial, g.nextWakeAt, g.wakePrompt, g.wakeReason, g.lastPushAt, g.pausedBy, g.revision,
   );
 }
 
@@ -352,6 +387,7 @@ export function newGoalRow(sessionKey: string, agentId: string): GoalRow {
     lastVerdict: "", lastReason: "", lastResponseSnippet: "",
     consecutiveStalled: 0, consecutiveTransportFailures: 0, consecutiveParseFailures: 0,
     judgeOutageAlerted: false, waitingOn: "", waitingReason: "", waitingUntil: 0,
-    pendingHumanDecisions: [], pendingRequest: null, pendingEval: null, lastDenial: "", revision: 1,
+    pendingHumanDecisions: [], pendingRequest: null, pendingEval: null, lastDenial: "",
+    nextWakeAt: 0, wakePrompt: "", wakeReason: "", lastPushAt: 0, pausedBy: "", revision: 1,
   };
 }

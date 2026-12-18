@@ -1,6 +1,28 @@
 # goal — the OpenClaw goal plugin
 
-Per-session goal ownership: the agent declares its goal, a judge audits it at every turn-end, and an unreached goal pushes a continuation prompt into the idle session. Reactive, event-driven — no timer, no hourly poll.
+Per-session goal ownership: the agent declares its goal, a judge audits it at every turn-end, and an unreached goal pushes a continuation prompt into the idle session. Reactive, event-driven — no timer, no hourly poll, and **no external supervisor cron**. An hourly `goal-supervisor` cron once covered this plugin's dead ends; it was removed on 2026-12-18 when the plugin learned to restart every stop path itself. Do not re-add one: if a goal stops, that's a plugin bug.
+
+## How a stopped session restarts (2026-12-18)
+
+The decision happens at the event — turn-end, worker-end, or a verdict. If pushing right now would be wrong, the decision is stored on the goal row as a durable wake (`next_wake_at` + prompt + reason) and the plugin's own 20-second sweeper fires it when it's due. A gateway restart can't lose a wake, and the first scan after startup pushes any active goal whose turn died with the old process.
+
+The plugin never pauses a goal. Every outcome except DONE leaves either a pushed turn or a scheduled wake:
+
+| Stop path | What the plugin does |
+|---|---|
+| Repeated replies (stall) | Escalation prompt from the second repeat — concrete artifact demanded, no yielding to a subagent that isn't proven running, strategy change at higher levels. From `maxStalledTurns` the wake backs off 10m → 20m → 40m → 60m → 120m. |
+| Duplicate turn-end inputs | The no-change gate still skips re-grading, but identical inputs count as a stall and escalate instead of stopping. |
+| Turn budget reached | Budget extends itself, the extension is recorded as a goal entry, and the prompt demands a corrected picture first. |
+| Judge/reflector unavailable | No turn charged. A daily-quota 429 wakes at the 00:05 UTC reset; other failures back off exponentially. |
+| Turn dies on quota 429 or ends empty | Not graded. Retry wake at the quota reset, or with backoff. |
+| Blocked (human-only) | Stays active, wake in 60m to re-check the blocker with live evidence and work the next unblocked item. |
+| Wait (seconds / subagents / process / user) | Every wait carries its own wake; the wake is the resume. Worker-end events can resume a subagent wait sooner. |
+| Push failure | The push reschedules itself with backoff. |
+| Gateway restart, killed turn, lost event | Startup scan pushes active goals with no pending eval; the sweeper pushes an active goal idle longer than `idleWakeMinutes` (45). |
+
+Pacing: `minPushIntervalSeconds` (600) is the floor between plugin pushes into one session. The decision is still instant — a push that would land sooner becomes a wake. Without it, a fast yield/reflector cycle burned the shared 1,000-request daily free quota in about 30 minutes on 2026-12-17.
+
+The only pause that stays paused is one a human asked for: `node scripts/goal-admin.mjs pause <sessionKey> [reason]`, lifted by `goal-admin.mjs resume`. The agent's own `resume` action refuses a human pause.
 
 ## Status (2026-11-16, end of day)
 
@@ -10,7 +32,7 @@ Built, loaded, and mostly verified live. The Judge, registry, stall detector, ju
 
 - **`goal` tool** (the agent calls it): `get` / `create` / `link` / `complete` / `wait` / `resume` / `clear`, plus the Muse-mirroring management actions `list` / `search` / `update` / `set_status` / `create_entry` / `update_entry` / `delete_entry` / `delete` (see "Management actions" below). `create` takes the objective + the acceptance criteria the agent writes itself — that declaration IS the inference. `complete` runs the audit and refuses when the verdict is not DONE.
 - **Registry**: SQLite `goal.db` in the OpenClaw state dir. One row per session, keyed to the session KEY (`agent:<id>:main`) — stable, survives compaction (fixes Hermes bug 1). The live goal state lives ONLY here, never in a file. Each row also carries `entries`: dated progress notes `{id, title, current_state, description, effective_at}` (mirrors Muse's `create_entry` / `update_entry` / `delete_entry`), stored as JSON in the row. DBs created before the `entries` column get it added on open (migration in `openRegistry`).
-- **Judge**: a separate one-shot model call (`openclaw capability model run`) asking "is the goal DONE?". Runs at EVERY turn-end, agent goals included (fixes Hermes bug 2). After N consecutive outages it pauses the goal instead of running unaudited forever (fixes Hermes bug 3). The judge checks the criteria against the ORIGINAL USER ASK (fixes Hermes bug 4).
+- **Judge**: a separate one-shot model call (`openclaw capability model run`) asking "is the goal DONE?". Runs at EVERY turn-end, agent goals included (fixes Hermes bug 2). Judge outages back off to a scheduled wake instead of pausing or running unaudited forever (fixes Hermes bug 3; see the restart table above). The judge checks the criteria against the ORIGINAL USER ASK (fixes Hermes bug 4).
 - **Push**: when the turn ends and the goal is not reached, the plugin pushes a continuation prompt into the idle session via `openclaw agent --session-key ... --message ...` (agentTurn). The push IS the wake.
 
 ## Install
@@ -62,7 +84,7 @@ Muse's `delete_briefing` has no OpenClaw equivalent and is intentionally not mir
 
 ## Reference
 
-- Spec: `goal-mechanism-spec.md` (Hermes goal tool + registry + Judge).
+- Spec: `goal-mechanism-spec.md` was never committed to this repo — this README plus the source headers are the spec of record (checked 2026-12-18).
 - Hermes: `tools/goal_tool.py`, `hermes_cli/goals.py` (judge_goal:1313, evaluate_after_turn, next_continuation_prompt:2300).
 
 
