@@ -1,5 +1,7 @@
 /**
- * goal registry — one goal row per agent session, in SQLite.
+ * goal registry — one goal row per AGENT (unique agent_id, 2026-12-18 TDD),
+ * in SQLite. The session key on the row is only the canonical main session
+ * pushes land in; every session of the agent resolves the same row.
  *
  * Keyed to the session KEY (e.g. `agent:product-lead-agentpod:main`), NOT a
  * rotating session id. The session key survives compaction/rotation, which
@@ -18,7 +20,50 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 export type GoalStatus = "active" | "waiting" | "done" | "cancelled" | "paused";
-export type GoalSource = "user" | "agent";
+export type GoalSource = "user" | "agent" | "charter";
+
+/** Charter for one staff agent (plugin config, owned by Den — TDD 2026-12-18 §1).
+ * The plugin compiles this into the agent's goal row deterministically; no LLM
+ * anywhere in that path, and the agent cannot edit these fields. */
+export interface Charter {
+  agentId: string;
+  objective: string;
+  acceptanceCriteria: string;
+  verification: string;
+  /** owner/repo whose live board the reflector snapshot reads. */
+  repo: string;
+  /** Canonical execution session pushes land in. Default agent:<id>:main. */
+  sessionKey: string;
+  dailyBudget?: number;
+}
+
+/** One board-sized outcome under the charter objective (TDD §4). The agent
+ * proposes it from the live board; static code checks the linked issues exist,
+ * the reflector validates before it sticks (status proposed -> active). */
+export interface Milestone {
+  title: string;
+  criteria: string;
+  linkedTaskIds: string[];
+  status: "proposed" | "active";
+  proposedAt: number;
+  validatedAt?: number;
+}
+
+/** A verbatim message from Den, captured in any session (TDD §3). */
+export interface Directive {
+  id: string;
+  agentId: string;
+  sessionKey: string;
+  senderId: string;
+  channel: string;
+  text: string;
+  createdAt: number;
+  processedAt: number;
+  processedNote: string;
+  includedPushes: number;
+}
+
+export const ENTRIES_CAP = 50;
 
 /**
  * A dated progress note on a goal, mirroring Muse's user_goal entries
@@ -74,7 +119,7 @@ export interface ReflectorVerdict {
  */
 export interface PendingEval {
   evalId: string;
-  kind: "turn-end" | "wait" | "complete";
+  kind: "turn-end" | "wait" | "complete" | "milestone";
   /** 0 while the eval is only queued on the row (the recording instance
    * could not schedule it); set when scheduleSessionTurn accepts it. */
   dispatchedAt: number;
@@ -140,6 +185,18 @@ export interface GoalRow {
    * The plugin never sets it, and only a human pause stays paused. */
   pausedBy: string;
   revision: number;
+  /** Charter repo (owner/repo); "" for non-charter goals. */
+  repo: string;
+  milestone: Milestone | null;
+  /** Daily plugin-caused request budget (TDD §6): UTC day, pushes +
+   * reflector/judge calls the plugin caused, limit (0 = config default). */
+  budgetDay: string;
+  budgetUsed: number;
+  budgetLimit: number;
+  /** Row revision for revision-checked saves (bumped on every save). */
+  rowRevision: number;
+  /** Signature of linked-work states at the last grading (artifact delta). */
+  lastLinkedSig: string;
 }
 
 const SCHEMA = `
@@ -179,7 +236,42 @@ CREATE TABLE IF NOT EXISTS goals (
   wake_reason TEXT NOT NULL DEFAULT '',
   last_push_at INTEGER NOT NULL DEFAULT 0,
   paused_by TEXT NOT NULL DEFAULT '',
-  revision INTEGER NOT NULL DEFAULT 1
+  revision INTEGER NOT NULL DEFAULT 1,
+  repo TEXT NOT NULL DEFAULT '',
+  milestone TEXT NOT NULL DEFAULT '',
+  budget_day TEXT NOT NULL DEFAULT '',
+  budget_used INTEGER NOT NULL DEFAULT 0,
+  budget_limit INTEGER NOT NULL DEFAULT 0,
+  row_revision INTEGER NOT NULL DEFAULT 1,
+  last_linked_sig TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS directives (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  session_key TEXT NOT NULL DEFAULT '',
+  sender_id TEXT NOT NULL DEFAULT '',
+  channel TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL,
+  dedup_key TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  processed_at INTEGER NOT NULL DEFAULT 0,
+  processed_note TEXT NOT NULL DEFAULT '',
+  included_pushes INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(agent_id, dedup_key)
+);
+CREATE TABLE IF NOT EXISTS goal_entries_archive (
+  id TEXT PRIMARY KEY,
+  session_key TEXT NOT NULL,
+  agent_id TEXT NOT NULL DEFAULT '',
+  entry_json TEXT NOT NULL,
+  archived_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS archived_goals (
+  session_key TEXT NOT NULL,
+  agent_id TEXT NOT NULL DEFAULT '',
+  row_json TEXT NOT NULL,
+  archived_at INTEGER NOT NULL,
+  reason TEXT NOT NULL DEFAULT ''
 );
 `;
 
@@ -222,7 +314,7 @@ function parseJsonObject<T>(raw: string): T | null {
 }
 
 function rowFromDb(r: Record<string, unknown>): GoalRow {
-  return {
+  const g: GoalRow = {
     sessionKey: String(r.session_key ?? ""),
     agentId: String(r.agent_id ?? ""),
     goal: String(r.goal ?? ""),
@@ -259,7 +351,30 @@ function rowFromDb(r: Record<string, unknown>): GoalRow {
     lastPushAt: Number(r.last_push_at ?? 0),
     pausedBy: String(r.paused_by ?? ""),
     revision: Number(r.revision ?? 1),
+    repo: String(r.repo ?? ""),
+    milestone: parseJsonObject<Milestone>(String(r.milestone ?? "")),
+    budgetDay: String(r.budget_day ?? ""),
+    budgetUsed: Number(r.budget_used ?? 0),
+    budgetLimit: Number(r.budget_limit ?? 0),
+    rowRevision: Number(r.row_revision ?? 1),
+    lastLinkedSig: String(r.last_linked_sig ?? ""),
   };
+  rememberRow(g);
+  return g;
+}
+
+// Revision-checked saves (TDD gap 12): remember the row as loaded, keyed by
+// session+rowRevision, so a save from a stale copy (an async gap let another
+// path write first) can merge only the fields its caller actually changed
+// onto the fresh row instead of upserting the whole stale row over a pause
+// or a pending eval. Spread copies keep rowRevision, so they find their base.
+const rowSnapshots = new Map<string, string>();
+function rememberRow(g: GoalRow): void {
+  rowSnapshots.set(`${g.sessionKey}@${g.rowRevision}`, JSON.stringify(g));
+  if (rowSnapshots.size > 400) {
+    const oldest = rowSnapshots.keys().next().value;
+    if (oldest) rowSnapshots.delete(oldest);
+  }
 }
 
 export function openRegistry(dbPath: string): DatabaseSync {
@@ -289,7 +404,50 @@ export function openRegistry(dbPath: string): DatabaseSync {
   ]) {
     if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE goals ADD COLUMN ${col} ${ddl}`);
   }
+  // Migration: charter end state (2026-12-18 TDD) — repo, milestone,
+  // daily budget, row revision, artifact signature.
+  for (const [col, ddl] of [
+    ["repo", "TEXT NOT NULL DEFAULT ''"],
+    ["milestone", "TEXT NOT NULL DEFAULT ''"],
+    ["budget_day", "TEXT NOT NULL DEFAULT ''"],
+    ["budget_used", "INTEGER NOT NULL DEFAULT 0"],
+    ["budget_limit", "INTEGER NOT NULL DEFAULT 0"],
+    ["row_revision", "INTEGER NOT NULL DEFAULT 1"],
+    ["last_linked_sig", "TEXT NOT NULL DEFAULT ''"],
+  ]) {
+    if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE goals ADD COLUMN ${col} ${ddl}`);
+  }
+  // Agent is the identity (TDD §2). Archive any duplicate rows for one agent
+  // (keep the canonical :main row, else the freshest) before the unique
+  // index, so the migration can never fail on live data.
+  const dups = db.prepare(
+    "SELECT agent_id FROM goals WHERE agent_id <> '' GROUP BY agent_id HAVING COUNT(*) > 1",
+  ).all() as { agent_id: string }[];
+  for (const { agent_id } of dups) {
+    const rows = db.prepare("SELECT * FROM goals WHERE agent_id = ?").all(agent_id) as Record<string, unknown>[];
+    rows.sort((a, b) =>
+      (String(b.session_key).endsWith(":main") ? 1 : 0) - (String(a.session_key).endsWith(":main") ? 1 : 0) ||
+      Number(b.updated_at ?? 0) - Number(a.updated_at ?? 0));
+    for (const extra of rows.slice(1)) {
+      db.prepare("INSERT INTO archived_goals (session_key, agent_id, row_json, archived_at, reason) VALUES (?, ?, ?, ?, ?)")
+        .run(String(extra.session_key), agent_id, JSON.stringify(extra), Date.now(), "duplicate agent row archived by agent-keyed migration (2026-12-18)");
+      db.prepare("DELETE FROM goals WHERE session_key = ?").run(String(extra.session_key));
+    }
+  }
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS goals_agent_unique ON goals(agent_id) WHERE agent_id <> ''");
   return db;
+}
+
+export function getGoalByAgent(db: DatabaseSync, agentId: string): GoalRow | null {
+  if (!agentId) return null;
+  const row = db.prepare("SELECT * FROM goals WHERE agent_id = ?").get(agentId) as
+    | Record<string, unknown> | undefined;
+  return row ? rowFromDb(row) : null;
+}
+
+/** Resolve a goal from any session of the agent: agent first, session second. */
+export function resolveGoal(db: DatabaseSync, sessionKey: string, agentId: string): GoalRow | null {
+  return getGoalByAgent(db, agentId) ?? getGoal(db, sessionKey);
 }
 
 export function getGoal(db: DatabaseSync, sessionKey: string): GoalRow | null {
@@ -301,7 +459,38 @@ export function getGoal(db: DatabaseSync, sessionKey: string): GoalRow | null {
 
 export function saveGoal(db: DatabaseSync, g: GoalRow): void {
   const now = Date.now();
+  // Revision check: if the DB row moved since this copy was loaded, merge
+  // only the caller's changed fields onto the fresh row.
+  const curRaw = db.prepare("SELECT * FROM goals WHERE session_key = ?").get(g.sessionKey) as
+    | Record<string, unknown> | undefined;
+  if (curRaw) {
+    const cur = rowFromDb(curRaw);
+    if (cur.rowRevision !== g.rowRevision) {
+      const base = rowSnapshots.get(`${g.sessionKey}@${g.rowRevision}`);
+      if (base) {
+        const baseObj = JSON.parse(base) as Record<string, unknown>;
+        const merged = { ...cur } as unknown as Record<string, unknown>;
+        for (const k of Object.keys(g) as (keyof GoalRow)[]) {
+          if (k === "rowRevision" || k === "updatedAt") continue;
+          if (JSON.stringify(g[k]) !== JSON.stringify(baseObj[k])) merged[k] = g[k];
+        }
+        Object.assign(g, merged);
+      }
+      // No base snapshot (fresh object): caller built the row deliberately;
+      // fall through to the full write, but still bump from the live revision.
+    }
+    g.rowRevision = cur.rowRevision + 1;
+  }
   g.updatedAt = now;
+  // Entries cap (TDD gap 10): keep the newest ENTRIES_CAP on the row, move
+  // the rest to goal_entries_archive — history is archived, never deleted.
+  if (g.entries.length > ENTRIES_CAP) {
+    const excess = g.entries.slice(0, g.entries.length - ENTRIES_CAP);
+    const ins = db.prepare(
+      "INSERT OR IGNORE INTO goal_entries_archive (id, session_key, agent_id, entry_json, archived_at) VALUES (?, ?, ?, ?, ?)");
+    for (const e of excess) ins.run(e.id, g.sessionKey, g.agentId, JSON.stringify(e), now);
+    g.entries = g.entries.slice(-ENTRIES_CAP);
+  }
   db.prepare(
     `INSERT INTO goals (
       session_key, agent_id, goal, acceptance_criteria, verification, user_ask,
@@ -310,9 +499,10 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
       consecutive_stalled, consecutive_transport_failures, consecutive_parse_failures,
       judge_outage_alerted, waiting_on, waiting_reason, waiting_until,
       pending_human_decisions, pending_request, pending_eval, last_denial,
-      next_wake_at, wake_prompt, wake_reason, last_push_at, paused_by, revision
+      next_wake_at, wake_prompt, wake_reason, last_push_at, paused_by, revision,
+      repo, milestone, budget_day, budget_used, budget_limit, row_revision, last_linked_sig
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     )
     ON CONFLICT(session_key) DO UPDATE SET
       agent_id=excluded.agent_id, goal=excluded.goal,
@@ -334,7 +524,10 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
       last_denial=excluded.last_denial,
       next_wake_at=excluded.next_wake_at, wake_prompt=excluded.wake_prompt,
       wake_reason=excluded.wake_reason, last_push_at=excluded.last_push_at,
-      paused_by=excluded.paused_by, revision=excluded.revision`,
+      paused_by=excluded.paused_by, revision=excluded.revision,
+      repo=excluded.repo, milestone=excluded.milestone, budget_day=excluded.budget_day,
+      budget_used=excluded.budget_used, budget_limit=excluded.budget_limit,
+      row_revision=excluded.row_revision, last_linked_sig=excluded.last_linked_sig`,
   ).run(
     g.sessionKey, g.agentId, g.goal, g.acceptanceCriteria, g.verification, g.userAsk,
     g.status, g.source, JSON.stringify(g.linkedTaskIds), JSON.stringify(g.subgoals),
@@ -346,7 +539,10 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
     g.pendingRequest ? JSON.stringify(g.pendingRequest) : "",
     g.pendingEval ? JSON.stringify(g.pendingEval) : "",
     g.lastDenial, g.nextWakeAt, g.wakePrompt, g.wakeReason, g.lastPushAt, g.pausedBy, g.revision,
+    g.repo, g.milestone ? JSON.stringify(g.milestone) : "", g.budgetDay, g.budgetUsed,
+    g.budgetLimit, g.rowRevision, g.lastLinkedSig,
   );
+  rememberRow(g);
 }
 
 export function deleteGoal(db: DatabaseSync, sessionKey: string): void {
@@ -370,7 +566,7 @@ export function listGoalsForAgent(db: DatabaseSync, agentId: string): GoalRow[] 
 
 /** Human-readable status line (mirrors Hermes GoalManager.status_line). */
 export function statusLine(g: GoalRow): string {
-  const src = g.source === "user" ? "user-set" : "self-set";
+  const src = g.source === "charter" ? "charter" : g.source === "user" ? "user-set" : "self-set";
   const base = `goal: ${g.goal} [${g.status}, ${src}, turn ${g.turnsUsed}/${g.maxTurns}]`;
   const verdict = g.lastVerdict ? ` last verdict: ${g.lastVerdict} — ${g.lastReason}` : "";
   const waiting = g.status === "waiting" && g.waitingReason ? ` waiting: ${g.waitingReason}` : "";
@@ -389,5 +585,48 @@ export function newGoalRow(sessionKey: string, agentId: string): GoalRow {
     judgeOutageAlerted: false, waitingOn: "", waitingReason: "", waitingUntil: 0,
     pendingHumanDecisions: [], pendingRequest: null, pendingEval: null, lastDenial: "",
     nextWakeAt: 0, wakePrompt: "", wakeReason: "", lastPushAt: 0, pausedBy: "", revision: 1,
+    repo: "", milestone: null, budgetDay: "", budgetUsed: 0, budgetLimit: 0,
+    rowRevision: 1, lastLinkedSig: "",
   };
+}
+
+// ---- directives inbox (TDD §3) ----
+
+function directiveFromDb(r: Record<string, unknown>): Directive {
+  return {
+    id: String(r.id), agentId: String(r.agent_id), sessionKey: String(r.session_key ?? ""),
+    senderId: String(r.sender_id ?? ""), channel: String(r.channel ?? ""),
+    text: String(r.text ?? ""), createdAt: Number(r.created_at ?? 0),
+    processedAt: Number(r.processed_at ?? 0), processedNote: String(r.processed_note ?? ""),
+    includedPushes: Number(r.included_pushes ?? 0),
+  };
+}
+
+/** Insert a directive; returns it, or null when it was already captured
+ * (same agent + dedup key — the gateway registers this plugin more than once). */
+export function insertDirective(db: DatabaseSync, d: Directive & { dedupKey: string }): Directive | null {
+  const r = db.prepare(
+    `INSERT OR IGNORE INTO directives (id, agent_id, session_key, sender_id, channel, text, dedup_key, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(d.id, d.agentId, d.sessionKey, d.senderId, d.channel, d.text, d.dedupKey, d.createdAt);
+  return Number(r.changes ?? 0) > 0 ? d : null;
+}
+
+export function unprocessedDirectives(db: DatabaseSync, agentId: string): Directive[] {
+  const rows = db.prepare(
+    "SELECT * FROM directives WHERE agent_id = ? AND processed_at = 0 ORDER BY created_at",
+  ).all(agentId) as Record<string, unknown>[];
+  return rows.map(directiveFromDb);
+}
+
+export function markDirectiveProcessed(db: DatabaseSync, agentId: string, id: string, note: string): boolean {
+  const r = db.prepare(
+    "UPDATE directives SET processed_at = ?, processed_note = ? WHERE id = ? AND agent_id = ? AND processed_at = 0",
+  ).run(Date.now(), note, id, agentId);
+  return Number(r.changes ?? 0) > 0;
+}
+
+export function countDirectivePush(db: DatabaseSync, ids: string[]): void {
+  const up = db.prepare("UPDATE directives SET included_pushes = included_pushes + 1 WHERE id = ?");
+  for (const id of ids) up.run(id);
 }

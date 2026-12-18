@@ -33,12 +33,15 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  getGoal, listGoals, listGoalsForAgent, openRegistry, saveGoal,
+  getGoal, getGoalByAgent, listGoals, listGoalsForAgent, openRegistry, saveGoal,
+  insertDirective, unprocessedDirectives,
   type GoalRow, type ReflectorVerdict,
 } from "./registry.js";
+import { parseCharters, ensureCharters, chargeBudget, budgetState } from "./charter.js";
+import { createHash } from "node:crypto";
 import {
   evaluateTurnEnd, applyTurnVerdict, applyWaitRequest, addGoalEntry,
-  pushOrSchedule, scheduleWake, clearWake, continuationFor, escalationFor,
+  pushOrSchedule, scheduleWake, clearWake, continuationFor, escalationFor, staticDoneGate,
   quotaWakeAt, backoffMs,
   setUserGoal, DEFAULT_CONFIG, type GoalConfig, type TurnJudgeResult,
 } from "./goal.js";
@@ -47,7 +50,7 @@ import {
   allLinkedTerminal,
   buildNudgePrompt,
   checkLinkedWork,
-  detectBlockerClaim,
+  detectBlockerClaim, fetchBoardSnapshot, boardSnapshotBlock,
   type LinkedItemState,
 } from "./nudge.js";
 import { judgeGoal, type JudgeOptions } from "./judge.js";
@@ -77,6 +80,9 @@ interface PluginConfig {
   idleWakeMinutes?: number;
   dbPath?: string;
   dryRun?: boolean;
+  charters?: unknown;
+  ownerSenderIds?: string[];
+  dailyRequestBudget?: number;
 }
 
 type LogFn = (message: string) => void;
@@ -111,6 +117,29 @@ function extractLastAssistantText(messages: unknown): string {
         }
       }
       const text = parts.join("\n").trim();
+      if (text) return text;
+    }
+  }
+  return "";
+}
+
+/** Last genuine user text in a run's messages (directive fallback only —
+ * the primary capture is message_received, which carries the verbatim
+ * content and sender id before any turn decoration). Internal/system
+ * provenance messages are skipped. */
+function extractLastUserText(messages: unknown): string {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i] as Record<string, unknown> | null;
+    if (!m || typeof m !== "object") continue;
+    const msg = (m.role ? m : (m.message as Record<string, unknown> | undefined)) ?? m;
+    if (msg.role !== "user") continue;
+    const prov = msg.provenance as { kind?: string } | undefined;
+    if (prov?.kind && prov.kind !== "external_user" && prov.kind !== "user") continue;
+    const content = msg.content;
+    if (typeof content === "string" && content.trim()) return content.trim();
+    if (Array.isArray(content)) {
+      const text = content.map((b) => typeof b === "string" ? b : (b as { text?: string })?.text ?? "").join("\n").trim();
       if (text) return text;
     }
   }
@@ -161,6 +190,11 @@ export default definePluginEntry({
       verdictTimeoutSeconds: typeof pc.verdictTimeoutSeconds === "number" && pc.verdictTimeoutSeconds > 0 ? pc.verdictTimeoutSeconds : DEFAULT_CONFIG.verdictTimeoutSeconds,
       minPushIntervalSeconds: typeof pc.minPushIntervalSeconds === "number" && pc.minPushIntervalSeconds >= 0 ? pc.minPushIntervalSeconds : DEFAULT_CONFIG.minPushIntervalSeconds,
       idleWakeMinutes: typeof pc.idleWakeMinutes === "number" && pc.idleWakeMinutes > 0 ? pc.idleWakeMinutes : DEFAULT_CONFIG.idleWakeMinutes,
+      charters: parseCharters(pc.charters),
+      ownerSenderIds: Array.isArray(pc.ownerSenderIds)
+        ? pc.ownerSenderIds.filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim())
+        : [],
+      dailyRequestBudget: typeof pc.dailyRequestBudget === "number" && pc.dailyRequestBudget > 0 ? pc.dailyRequestBudget : DEFAULT_CONFIG.dailyRequestBudget,
     };
     const enabledAgents = new Set(
       (Array.isArray(pc.enabledAgents) ? pc.enabledAgents : []).filter((a): a is string => typeof a === "string" && !!a.trim()),
@@ -241,6 +275,17 @@ export default definePluginEntry({
       log("workflow api unavailable: reflector disabled — one-shot judge path remains in effect");
     }
     log(`routes: push=${pushRoute}, reflector=${reflectorActive ? "on" : "off"}, verdictTimeout=${cfg.verdictTimeoutSeconds}s`);
+    // Charter coverage is a static invariant (TDD §1): ensure on startup
+    // here, and again in every sweeper cycle. No model call either time, so
+    // quota and transcript quality cannot break it.
+    if (cfg.charters.length > 0) {
+      try {
+        ensureCharters(getDb(), cfg.charters, log);
+        log(`charter: ${cfg.charters.length} charter(s) ensured at startup (${cfg.charters.map((c) => c.agentId).join(", ")}); workers/personal agents get no rows`);
+      } catch (err) {
+        log(`charter: startup ensure failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     const makePushOpts = (): PushOptions => ({
       cliPath: cfg.cliPath,
       timeoutSeconds: cfg.pushTimeoutSeconds,
@@ -303,7 +348,8 @@ export default definePluginEntry({
       if (goal.pendingEval) return;
       nudgeInFlight.add(goal.sessionKey);
       try {
-        const linked = await checkLinkedWork(goal.linkedTaskIds, 30_000);
+        const linked = await checkLinkedWork(
+          goal.milestone?.linkedTaskIds?.length ? goal.milestone.linkedTaskIds : goal.linkedTaskIds, 30_000);
         const parkedOnSubagents = goal.status === "waiting" && goal.waitingOn === "subagents";
         const terminal = allLinkedTerminal(linked);
         // A timed (seconds) wait is a promise the agent made to itself.
@@ -492,14 +538,18 @@ export default definePluginEntry({
     /** Send an evaluation of `goal` into the agent's reflector session. */
     const dispatchEval = async (
       goal: GoalRow,
-      kind: "turn-end" | "wait" | "complete",
+      kind: "turn-end" | "wait" | "complete" | "milestone",
       payload: { response?: string; claim?: string },
     ): Promise<"dispatched" | "queued" | "duplicate" | "unavailable"> => {
       if (!reflectorActive || !scheduleTurn) return "unavailable";
       if (reflectorState.dispatching.has(goal.sessionKey)) return "queued";
       reflectorState.dispatching.add(goal.sessionKey);
       try {
-        const linked = await checkLinkedWork(goal.linkedTaskIds, 30_000);
+        const linked = await checkLinkedWork(
+          goal.milestone?.linkedTaskIds?.length ? goal.milestone.linkedTaskIds : goal.linkedTaskIds, 30_000);
+        // Live board snapshot, fetched statically: the reflector's
+        // independence comes from its inputs (TDD §5).
+        const board = goal.repo ? await fetchBoardSnapshot(goal.repo) : null;
         // No-change gate (turn-end only): identical inputs to the last
         // dispatched evaluation mean the verdict would be identical.
         // Skipping here sets no pendingEval, so the sweeper has nothing to
@@ -522,6 +572,7 @@ export default definePluginEntry({
           claim: payload.claim,
           response: payload.response,
           linkedStates: linked,
+          boardBlock: boardSnapshotBlock(board),
           seeded,
         });
         const withEval: GoalRow = {
@@ -554,6 +605,8 @@ export default definePluginEntry({
         const curOk = getGoal(getDb(), goal.sessionKey);
         if (curOk?.pendingEval?.evalId === evalId) {
           curOk.pendingEval = { ...curOk.pendingEval, dispatchedAt: Date.now() };
+          curOk.lastLinkedSig = linked.map((i) => `${i.id}:${i.state}`).join(",");
+          chargeBudget(curOk);
           saveGoal(getDb(), curOk);
         }
         reflectorState.seeded.add(goal.agentId);
@@ -586,6 +639,45 @@ export default definePluginEntry({
       if (!goal?.pendingEval) return;
       const pending = goal.pendingEval;
       const kind = pending.kind;
+      if (kind === "milestone" && !verdict && !pending.awaitingLateUntil) {
+        goal.pendingEval = { ...pending, awaitingLateUntil: Date.now() + 10 * 60_000 };
+        saveGoal(db, goal);
+        log(`reflector: no milestone verdict yet for ${goal.sessionKey} — holding eval open 10m for a late verdict`);
+        return;
+      }
+      if (kind === "milestone") {
+        goal.pendingEval = null;
+        if (goal.milestone?.status !== "proposed") { saveGoal(db, goal); return; }
+        if (!verdict) {
+          // Reflector never ruled: static code already verified the issues
+          // exist and are open, so the milestone sticks rather than leaving
+          // the agent milestone-less. Recorded as such, never silent.
+          goal.milestone = { ...goal.milestone, status: "active", validatedAt: Date.now() };
+          addGoalEntry(goal, "milestone active (static fallback)", "The reflector returned no verdict within the grace window; static issue checks had passed, so the milestone activated without it.");
+          saveGoal(db, goal);
+          log(`reflector: milestone for ${goal.sessionKey} activated by static fallback (no verdict)`);
+          return;
+        }
+        addGoalEntry(goal, "reflector verdict (milestone)", `${verdict.decision ?? verdict.verdict} — ${verdict.reason}`);
+        if (verdict.decision === "deny") {
+          const title = goal.milestone.title;
+          goal.milestone = null; goal.linkedTaskIds = [];
+          goal.lastDenial = `milestone "${title}" denied by the reflector: ${verdict.reason}`;
+          saveGoal(db, goal);
+          log(`reflector: milestone DENIED for ${goal.sessionKey}: ${verdict.reason}`);
+          if (!cfg.dryRun) {
+            const r = await pushOrSchedule(db, goal, goal.agentId,
+              `[goal plugin] Your proposed milestone was DENIED against the live board. ${verdict.reason}\nPropose the corrected milestone in this turn, linked to the real open issues, then start it.`,
+              cfg, makePushOpts(), { reason: "milestone denial" });
+            log(`reflector: milestone denial ${r.action} for ${goal.sessionKey}`);
+          }
+          return;
+        }
+        goal.milestone = { ...goal.milestone, status: "active", validatedAt: Date.now() };
+        saveGoal(db, goal);
+        log(`reflector: milestone APPROVED for ${goal.sessionKey}: ${goal.milestone.title}`);
+        return;
+      }
       if (kind !== "turn-end" && !goal.pendingRequest) {
         // The request was already resolved by another path; just close
         // out the evaluation record.
@@ -652,6 +744,33 @@ export default definePluginEntry({
           : v.decision === "approve" || (v.decision === undefined && v.verdict === "wait");
       if (approved) {
         if (kind === "complete") {
+          // Static code has the last word even over an approval: linked
+          // work may have reopened while the reflector was thinking.
+          const gate = await staticDoneGate(goal, `${v.reason}\n${req.reason}`);
+          if (!gate.ok) {
+            goal.lastDenial = `complete approved by the reflector but rejected by static code: ${gate.reason}`;
+            saveGoal(db, goal);
+            log(`reflector: completion approval OVERTURNED by static code for ${goal.sessionKey}: ${gate.reason}`);
+            if (!cfg.dryRun) await pushOrSchedule(db, goal, goal.agentId,
+              `[goal plugin] Static code rejected the completion: ${gate.reason}. The goal stays active.`,
+              cfg, makePushOpts(), { reason: "static done gate" });
+            return;
+          }
+          if (goal.source === "charter") {
+            const doneTitle = goal.milestone?.title ?? "milestone";
+            addGoalEntry(goal, "milestone done", `${doneTitle} — ${gate.reason}. Reflector: ${v.reason}`);
+            goal.milestone = null; goal.linkedTaskIds = []; goal.lastLinkedSig = "";
+            goal.lastVerdict = "done"; goal.lastReason = v.reason; goal.consecutiveStalled = 0;
+            saveGoal(db, goal);
+            log(`reflector: milestone completion APPROVED for ${goal.sessionKey} (${doneTitle}); objective stays open`);
+            if (!cfg.dryRun) {
+              const r = await pushOrSchedule(db, goal, goal.agentId,
+                `[goal plugin] Milestone done: "${doneTitle}" — ${gate.reason}.\nThe charter objective does not complete with it: ${goal.goal}\nPropose the NEXT milestone from the live board in this turn, then start it.`,
+                cfg, makePushOpts(), { reason: "milestone done — next milestone" });
+              log(`reflector: next-milestone ${r.action} for ${goal.sessionKey}`);
+            }
+            return;
+          }
           goal.status = "done";
           goal.lastVerdict = "done";
           goal.lastReason = v.reason;
@@ -704,7 +823,15 @@ export default definePluginEntry({
       // without this gate it approves parks against open issues on claim
       // text alone (observed 2026-11-19: wait approved while
       // VibeTechnologies/AgentPod#6225 was still open).
-      if (goal.linkedTaskIds.length > 0) {
+      const completeGate = req.kind === "complete" ? await staticDoneGate(goal, req.reason) : null;
+      if (req.kind === "complete" && completeGate && !completeGate.ok) {
+        const synthetic: ReflectorVerdict = { verdict: "continue", reason: completeGate.reason, decision: "deny", at: Date.now() };
+        goal.pendingEval = { evalId: `fallback-${Date.now()}`, kind: req.kind, dispatchedAt: Date.now(), response: req.reason, verdict: synthetic };
+        saveGoal(getDb(), goal);
+        await applyReflectorOutcome(goal, synthetic);
+        return;
+      }
+      if (req.kind !== "complete" && goal.linkedTaskIds.length > 0) {
         const linked = await checkLinkedWork(goal.linkedTaskIds, 30_000);
         if (!allLinkedTerminal(linked)) {
           const openItems = linked
@@ -729,6 +856,7 @@ export default definePluginEntry({
           return;
         }
       }
+      chargeBudget(goal, getDb());
       const judge = await judgeGoal(
         {
           goal: goal.goal,
@@ -804,6 +932,9 @@ export default definePluginEntry({
       if (reflectorState.sweeping) return;
       reflectorState.sweeping = true;
       try {
+        // Coverage first, every cycle: a deleted charter row exists again
+        // within 20s, with a wake, and no model call involved.
+        if (cfg.charters.length > 0) ensureCharters(getDb(), cfg.charters, log);
         const goals = listGoals(getDb());
         for (const goal of goals) {
           if (isReflectorSession(goal.sessionKey) || goal.sessionKey.startsWith("cron_")) continue;
@@ -833,7 +964,9 @@ export default definePluginEntry({
             const ageMs = Date.now() - (goal.pendingEval.dispatchedAt || goal.pendingEval.queuedAt || Date.now());
             if (ageMs > cfg.verdictTimeoutSeconds * 1000) {
               log(`reflector: eval for ${goal.sessionKey} timed out after ${Math.round(ageMs / 1000)}s — one-shot judge fallback`);
-              if (goal.pendingEval.kind === "turn-end") {
+              if (goal.pendingEval.kind === "milestone") {
+                await applyReflectorOutcome(goal, null);
+              } else if (goal.pendingEval.kind === "turn-end") {
                 await resolveTurnEndWithJudge(goal);
               } else {
                 const cur = getGoal(getDb(), goal.sessionKey);
@@ -843,6 +976,19 @@ export default definePluginEntry({
                 }
                 await resolveRequestWithJudge(goal);
               }
+            }
+            continue;
+          }
+          if (goal.milestone?.status === "proposed" && goal.status === "active") {
+            const m = goal.milestone;
+            const d = reflectorActive
+              ? await dispatchEval(goal, "milestone", { claim: `Milestone: ${m.title}\nCriteria: ${m.criteria}\nLinked: ${m.linkedTaskIds.join(", ")}` })
+              : "unavailable";
+            if (d === "unavailable") {
+              goal.milestone = { ...m, status: "active", validatedAt: Date.now() };
+              addGoalEntry(goal, "milestone active (static fallback)", "Reflector unavailable; static issue checks had passed at proposal.");
+              saveGoal(getDb(), goal);
+              log(`sweeper: milestone activated by static fallback for ${goal.sessionKey}`);
             }
             continue;
           }
@@ -880,6 +1026,8 @@ export default definePluginEntry({
           // was lost (gateway restart, killed turn, duplicate-eval gate
           // before 2026-12-18). Push it; the min interval paces repeats.
           if (goal.status === "active" && !goal.nextWakeAt && isIdle(goal)) {
+            const b = budgetState(goal, cfg.dailyRequestBudget);
+            if (b.atBudget) log(`sweeper: ${goal.agentId} at daily budget ${b.used}/${b.limit} — pushes stretched to hourly, not stopped`);
             await nudgeGoal(goal, "periodic");
           }
         }
@@ -916,6 +1064,77 @@ export default definePluginEntry({
         await applyReflectorOutcome(goal, verdict);
       }
     };
+
+
+    // ---- directives inbox + tool-call accounting (TDD §3/§5) ----
+    // Den's words are captured at receipt, by sender id: message_received
+    // carries the verbatim content and the channel sender before any turn
+    // decoration, and it fires even when the turn itself dies on quota.
+    // agent_end keeps a guarded fallback (owner sender, no directive for
+    // that session in the last 10 minutes) in case a channel does not emit
+    // the receipt hook. Tool calls are counted per run from after_tool_call,
+    // with llm_input marking the run as seen — agent_end itself exposes no
+    // tool calls (its event is runId/messages/success/error only), so this
+    // is the honest signal, and an unseen run is "unknown", never zero.
+    const runState = ((globalThis as unknown as {
+      __goalRunState?: { seen: Map<string, number>; tools: Map<string, number> };
+    }).__goalRunState ??= { seen: new Map<string, number>(), tools: new Map<string, number>() });
+    const pruneRuns = () => {
+      if (runState.seen.size <= 500) return;
+      const cutoff = Date.now() - 6 * 3600_000;
+      for (const [k, v] of runState.seen) if (v < cutoff) { runState.seen.delete(k); runState.tools.delete(k); }
+    };
+    const charterAgentFor = (sessionKey: string): string => {
+      const m = sessionKey.match(/^agent:([^:]+):/);
+      const id = m?.[1] ?? "";
+      return cfg.charters.some((c) => c.agentId === id) ? id : "";
+    };
+    const captureDirective = (args: {
+      agentId: string; sessionKey: string; senderId: string; channel: string;
+      text: string; messageId: string; at: number; via: string;
+    }): boolean => {
+      const text = args.text.trim();
+      if (!args.agentId || !text || !cfg.ownerSenderIds.includes(args.senderId)) return false;
+      const dedupKey = args.messageId
+        ? `msg:${args.messageId}`
+        : `hash:${createHash("sha256").update(`${args.sessionKey}|${args.at || ""}|${text}`).digest("hex").slice(0, 24)}`;
+      const saved = insertDirective(getDb(), {
+        id: `d-${randomUUID().slice(0, 8)}`, agentId: args.agentId, sessionKey: args.sessionKey,
+        senderId: args.senderId, channel: args.channel, text,
+        createdAt: args.at || Date.now(), processedAt: 0, processedNote: "", includedPushes: 0, dedupKey,
+      });
+      if (saved) log(`directive: captured Den's message for ${args.agentId} from ${args.sessionKey} via ${args.via} (${saved.id}, ${text.length} chars) — it rides the next main push verbatim`);
+      return !!saved;
+    };
+    if (cfg.charters.length > 0 && cfg.ownerSenderIds.length > 0) {
+      api.on("message_received", (event, ctx) => {
+        try {
+          const sessionKey = String(readField(ctx, "sessionKey") ?? readField(event, "sessionKey") ?? "");
+          const agentId = charterAgentFor(sessionKey);
+          if (!agentId) return;
+          captureDirective({
+            agentId, sessionKey,
+            senderId: String(readField(event, "senderId") ?? readField(ctx, "senderId") ?? ""),
+            channel: String(readField(ctx, "channelId") ?? ""),
+            text: String(readField(event, "content") ?? ""),
+            messageId: String(readField(event, "messageId") ?? readField(ctx, "messageId") ?? ""),
+            at: Number(readField(event, "timestamp") ?? 0),
+            via: "message_received",
+          });
+        } catch { /* capture must never break delivery */ }
+      });
+    }
+    api.on("llm_input", (event) => {
+      const runId = String(readField(event, "runId") ?? "");
+      if (runId) { runState.seen.set(runId, Date.now()); pruneRuns(); }
+    });
+    api.on("after_tool_call", (event, ctx) => {
+      const runId = String(readField(event, "runId") ?? readField(ctx, "runId") ?? "");
+      if (runId) {
+        runState.seen.set(runId, Date.now());
+        runState.tools.set(runId, (runState.tools.get(runId) ?? 0) + 1);
+      }
+    });
 
     // ---- turn-end: Judge the goal, push if not reached (the reactive wake) ----
     // W16: evaluations are serialized per session. agent_end can fire
@@ -968,8 +1187,28 @@ export default definePluginEntry({
           // linked work just went terminal, the driver resumes the
           // goal and pushes its own main session.
           await maybeResumeOnWorkerEnd(sessionKey, agentId);
-          const goal = getGoal(getDb(), sessionKey);
+          // Agent-keyed (TDD §2): any session resolves the agent's one row,
+          // but only the canonical main session is graded and pushed. Slack
+          // threads stay conversations; what they contribute is Den's
+          // directives, captured at receipt above.
+          const goal = getGoalByAgent(getDb(), agentId) ?? getGoal(getDb(), sessionKey);
           if (!goal) return;
+          if (goal.sessionKey !== sessionKey) {
+            const senderId = String(readField(ctx, "senderId") ?? "");
+            if (senderId && cfg.ownerSenderIds.includes(senderId) && goal.source === "charter") {
+              const recent = unprocessedDirectives(getDb(), goal.agentId)
+                .some((d) => d.sessionKey === sessionKey && Date.now() - d.createdAt < 10 * 60_000);
+              if (!recent) {
+                captureDirective({
+                  agentId: goal.agentId, sessionKey, senderId,
+                  channel: String(readField(ctx, "channel") ?? readField(ctx, "channelId") ?? ""),
+                  text: extractLastUserText(readField(event, "messages")),
+                  messageId: "", at: Date.now(), via: "agent_end fallback",
+                });
+              }
+            }
+            return;
+          }
           // An evaluation is already in flight for this goal — the
           // reflector's verdict (or the timeout fallback) resolves it;
           // never dispatch a second one over it.
@@ -1015,6 +1254,35 @@ export default definePluginEntry({
             });
             log(`turn-end: dead turn for ${sessionKey}: ${r.action}: ${r.reason}`);
             return;
+          }
+          // Artifact-delta gate (TDD §5): a turn with no tool calls and no
+          // linked-work change does not earn a reflector call. Static code
+          // counts it as a stall with backoff. "No tool calls" is only
+          // claimed when llm_input saw this run and after_tool_call never
+          // fired for it; an unseen run is unknown and gets graded.
+          const runSeen = !!runKey && runState.seen.has(runKey);
+          const toolCalls = runKey ? (runState.tools.get(runKey) ?? 0) : 0;
+          if (runSeen && toolCalls === 0) {
+            const linkedIds = goal.milestone?.linkedTaskIds?.length ? goal.milestone.linkedTaskIds : goal.linkedTaskIds;
+            const sig = linkedIds.length
+              ? (await checkLinkedWork(linkedIds, 30_000)).map((i) => `${i.id}:${i.state}`).join(",")
+              : "";
+            if (!linkedIds.length || sig === goal.lastLinkedSig) {
+              goal.consecutiveStalled += 1;
+              goal.lastReason = `turn with no tool calls and no artifact delta (${goal.consecutiveStalled} stalled) — reflector skipped by static code`;
+              const r = await pushOrSchedule(getDb(), goal, agentId || goal.agentId,
+                `${escalationFor(goal)}\n\n[goal plugin] Your last turn made ZERO tool calls and the linked work did not change, so static code counted it as a stall without spending a reflector call. Prose is not progress: use tools this turn and end with an artifact.`,
+                cfg, makePushOpts(), {
+                  reason: goal.lastReason,
+                  notBefore: goal.consecutiveStalled >= cfg.maxStalledTurns
+                    ? Date.now() + backoffMs(goal.consecutiveStalled - cfg.maxStalledTurns + 1) : 0,
+                  failureLevel: Math.max(goal.consecutiveStalled, 1),
+                });
+              log(`turn-end: no-tool/no-delta stall for ${sessionKey}: ${r.action}: ${r.reason}`);
+              return;
+            }
+            goal.lastLinkedSig = sig;
+            saveGoal(getDb(), goal);
           }
           if (reflectorActive) {
             const d = await dispatchEval(goal, "turn-end", { response: lastResponse });

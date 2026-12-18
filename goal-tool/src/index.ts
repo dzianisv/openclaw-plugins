@@ -26,14 +26,15 @@ import { join } from "node:path";
 import { handleGoalAction, DEFAULT_CONFIG, type GoalConfig } from "../../goal-plugin/dist/goal.js";
 import { judgeGoal, type JudgeOptions } from "../../goal-plugin/dist/judge.js";
 import { openRegistry } from "../../goal-plugin/dist/registry.js";
+import { parseCharters } from "../../goal-plugin/dist/charter.js";
 import { GOAL_TOOL_DESCRIPTION } from "../../goal-plugin/dist/prompts.js";
 
 const GoalParamsSchema = Type.Object(
   {
     action: Type.String({
       enum: ["get", "create", "link", "complete", "wait", "resume", "clear",
-        "list", "search", "update", "set_status", "create_entry", "update_entry", "delete_entry", "delete", "verdict"],
-      description: "get | create | link | complete | wait | resume | clear | list | search | update | set_status | create_entry | update_entry | delete_entry | delete | verdict (reflector-only)",
+        "list", "search", "update", "set_status", "create_entry", "update_entry", "delete_entry", "delete", "verdict", "milestone", "directive_done"],
+      description: "get | milestone | directive_done | complete | wait | resume | list | search | create_entry | update_entry | delete_entry | verdict (reflector-only). create/update/set_status/clear/delete are refused for charter goals — Den owns the objective.",
     }),
     objective: Type.Optional(Type.String({ description: "For create: the outcome in one sentence, verifiable, 12-600 chars." })),
     evidence: Type.Optional(Type.String({ description: "For complete: what proves the acceptance criteria are met (commands run, URLs, ids)." })),
@@ -41,7 +42,7 @@ const GoalParamsSchema = Type.Object(
     verification: Type.Optional(Type.String({ description: "For create: how the audit confirms the criteria (commands, URLs, checks)." })),
     user_ask: Type.Optional(Type.String({ description: "For create: the original user ask this goal comes from (so the judge can check the criteria against it)." })),
     replace: Type.Optional(Type.Boolean({ description: "For create: replace the agent's own current goal because the user redirected the work. Refused for user-set goals." })),
-    task_ids: Type.Optional(Type.Array(Type.String(), { description: "For create/link: kanban card ids (t_...) this goal is about." })),
+    task_ids: Type.Optional(Type.Array(Type.String(), { description: 'For milestone/link: real GitHub issues, ["owner/repo#N", ...]. Static code checks they exist.' })),
     max_turns: Type.Optional(Type.Integer({ description: "For create: optional continuation budget; default 20." })),
     on: Type.Optional(Type.String({ description: "For wait: subagents | process | seconds | user." })),
     process_session: Type.Optional(Type.String({ description: "For wait on=process: the process session id." })),
@@ -65,6 +66,8 @@ const GoalParamsSchema = Type.Object(
     human_category: Type.Optional(Type.String({ description: "For verdict (reflector-only): for human_only blocks — money | credentials | irreversible | reversible_choice." })),
     human_decision: Type.Optional(Type.String({ description: "For verdict (reflector-only): the exact question for the human, when blocked human_only." })),
     wait_for_seconds: Type.Optional(Type.Integer({ description: "For verdict (reflector-only): for a wait verdict — how long to wait." })),
+    directive_id: Type.Optional(Type.String({ description: "For directive_done: the directive id from the push or goal get." })),
+    note: Type.Optional(Type.String({ description: "For directive_done: what you actually did about Den's directive (flag a charter conflict here)." })),
   },
   { additionalProperties: false },
 );
@@ -85,6 +88,16 @@ const GoalToolConfigSchema = Type.Object({
   verdictTimeoutSeconds: Type.Optional(Type.Number()),
   dbPath: Type.Optional(Type.String()),
   dryRun: Type.Optional(Type.Boolean()),
+  minPushIntervalSeconds: Type.Optional(Type.Number()),
+  idleWakeMinutes: Type.Optional(Type.Number()),
+  dailyRequestBudget: Type.Optional(Type.Number()),
+  ownerSenderIds: Type.Optional(Type.Array(Type.String())),
+  charters: Type.Optional(Type.Array(Type.Object({
+    agentId: Type.String(), objective: Type.String(),
+    acceptanceCriteria: Type.Optional(Type.String()), verification: Type.Optional(Type.String()),
+    repo: Type.Optional(Type.String()), sessionKey: Type.Optional(Type.String()),
+    dailyBudget: Type.Optional(Type.Number()),
+  }))),
 });
 
 function resolveStateDir(): string {
@@ -129,6 +142,11 @@ export default defineToolPlugin({
           pushRoute: pc.pushRoute === "cli" ? "cli" : "api",
           verdictTimeoutSeconds: typeof pc.verdictTimeoutSeconds === "number" && pc.verdictTimeoutSeconds > 0 ? pc.verdictTimeoutSeconds : DEFAULT_CONFIG.verdictTimeoutSeconds,
           dryRun: pc.dryRun === true,
+          minPushIntervalSeconds: typeof pc.minPushIntervalSeconds === "number" ? pc.minPushIntervalSeconds : DEFAULT_CONFIG.minPushIntervalSeconds,
+          idleWakeMinutes: typeof pc.idleWakeMinutes === "number" ? pc.idleWakeMinutes : DEFAULT_CONFIG.idleWakeMinutes,
+          charters: parseCharters(pc.charters),
+          ownerSenderIds: Array.isArray(pc.ownerSenderIds) ? pc.ownerSenderIds.filter((x): x is string => typeof x === "string") : [],
+          dailyRequestBudget: typeof pc.dailyRequestBudget === "number" && pc.dailyRequestBudget > 0 ? pc.dailyRequestBudget : DEFAULT_CONFIG.dailyRequestBudget,
         };
         const enabledAgents = new Set(
           (Array.isArray(pc.enabledAgents) ? pc.enabledAgents : []).filter((a): a is string => typeof a === "string" && !!a.trim()),
@@ -196,6 +214,8 @@ export default defineToolPlugin({
                 human_category: typeof p.human_category === "string" ? p.human_category : undefined,
                 human_decision: typeof p.human_decision === "string" ? p.human_decision : undefined,
                 wait_for_seconds: typeof p.wait_for_seconds === "number" ? p.wait_for_seconds : undefined,
+                directive_id: typeof p.directive_id === "string" ? p.directive_id : undefined,
+                note: typeof p.note === "string" ? p.note : undefined,
               },
               cfg,
               (input) => judgeGoal(input, judgeOpts),

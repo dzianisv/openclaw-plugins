@@ -178,3 +178,138 @@ export function buildNudgePrompt(
   );
   return lines.join("\n");
 }
+
+// ---- static evidence for the reflector (TDD §5, 2026-12-18) ----
+// The reflector is the same free model as the worker, so its independence
+// comes from its inputs: this snapshot goes into the prompt AHEAD of the
+// agent's prose, and the checks below run in static code around the verdict.
+
+export interface BoardSnapshot {
+  repo: string;
+  openIssues: number;
+  labelCounts: Record<string, number>;
+  recent: { number: number; title: string; labels: string[] }[];
+  error?: string;
+  at: number;
+}
+
+const boardCache = new Map<string, BoardSnapshot>();
+
+export async function fetchBoardSnapshot(repo: string, timeoutMs = 30_000): Promise<BoardSnapshot | null> {
+  if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) return null;
+  const cached = boardCache.get(repo);
+  if (cached && Date.now() - cached.at < 5 * 60_000) return cached;
+  try {
+    const out = await runGh(
+      ["issue", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,updatedAt"],
+      timeoutMs,
+    );
+    const issues = JSON.parse(out) as { number: number; title: string; labels?: { name: string }[]; updatedAt?: string }[];
+    const labelCounts: Record<string, number> = {};
+    for (const i of issues) for (const l of i.labels ?? []) {
+      if (l.name.startsWith("board:") || l.name === "inprogress" || l.name === "release" || l.name === "production-readiness")
+        labelCounts[l.name] = (labelCounts[l.name] ?? 0) + 1;
+    }
+    const snap: BoardSnapshot = {
+      repo, openIssues: issues.length, labelCounts,
+      recent: [...issues].sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")))
+        .slice(0, 12).map((i) => ({ number: i.number, title: i.title.slice(0, 140), labels: (i.labels ?? []).map((l) => l.name) })),
+      at: Date.now(),
+    };
+    boardCache.set(repo, snap);
+    return snap;
+  } catch (err) {
+    return { repo, openIssues: -1, labelCounts: {}, recent: [], at: Date.now(),
+      error: `gh board check failed: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}` };
+  }
+}
+
+export function boardSnapshotBlock(snap: BoardSnapshot | null): string {
+  if (!snap) return "";
+  if (snap.error) return `LIVE BOARD (${snap.repo}): unavailable — ${snap.error}. Do not invent board state.`;
+  const labels = Object.entries(snap.labelCounts).map(([k, v]) => `${k}=${v}`).join(", ") || "none";
+  return [
+    `LIVE BOARD SNAPSHOT — ${snap.repo}, fetched mechanically by the plugin just now (this outranks any agent prose below):`,
+    `open issues: ${snap.openIssues} · labels: ${labels}`,
+    `most recently updated open issues:`,
+    ...snap.recent.map((i) => `- #${i.number} [${i.labels.join(",") || "no labels"}] ${i.title}`),
+  ].join("\n");
+}
+
+/** Verify a merged PR cited in text (PR URL, or "PR #N" / "owner/repo#N" near
+ * the word PR). Returns the verified ref, or null. Static gh check only. */
+export async function verifyMergedPr(text: string, defaultRepo: string, timeoutMs = 30_000): Promise<string | null> {
+  const refs: { repo: string; number: number }[] = [];
+  for (const m of text.matchAll(/github\.com\/([^/\s]+)\/([^/\s#]+)\/pull\/(\d+)/g))
+    refs.push({ repo: `${m[1]}/${m[2]}`, number: Number(m[3]) });
+  for (const m of text.matchAll(/\bPR\s*(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/gi))
+    refs.push({ repo: m[1] ?? defaultRepo, number: Number(m[2]) });
+  for (const ref of refs.filter((r) => r.repo).slice(0, 5)) {
+    try {
+      const out = await runGh(["pr", "view", String(ref.number), "--repo", ref.repo, "--json", "state,mergedAt,title"], timeoutMs);
+      const pr = JSON.parse(out) as { state?: string; mergedAt?: string; title?: string };
+      if (String(pr.state).toUpperCase() === "MERGED" && pr.mergedAt)
+        return `${ref.repo}#${ref.number} MERGED ${pr.mergedAt} — ${String(pr.title ?? "").slice(0, 120)}`;
+    } catch { /* not a PR, or gh failed: unverifiable, never counts as proof */ }
+  }
+  return null;
+}
+
+export interface IssueRefCheck { mismatches: string[]; facts: string[] }
+
+const STOPWORDS = new Set("the a an and or of to in on for with is are was were be been still not no now this that it its at by from as into over after before issue issues pr open closed done unresolved resolved blocked blocking work task goal verdict continue missing needs need fix fixed".split(" "));
+
+/**
+ * Check issue numbers a verdict reason names against the real title/state
+ * (the #6210 case: 8+ verdicts called a post-deploy-check issue a missing
+ * Slack token). A mismatch is: the issue does not exist, the reason's state
+ * claim contradicts GitHub, or a descriptive phrase attached to the ref
+ * shares no content word with the real title. Bare "#N unresolved" carries
+ * no description and is judged on state only — this check must not punish
+ * terse-but-true reasons.
+ */
+export async function checkIssueRefs(text: string, defaultRepo: string, timeoutMs = 30_000): Promise<IssueRefCheck> {
+  const out: IssueRefCheck = { mismatches: [], facts: [] };
+  if (!text) return out;
+  const found = new Map<string, { repo: string; number: number; context: string }>();
+  const patterns = [
+    /([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)/g,
+    /#(\d+)\b/g,
+  ];
+  for (const m of text.matchAll(patterns[0])) {
+    const key = `${m[1]}#${m[2]}`;
+    if (!found.has(key)) found.set(key, { repo: m[1], number: Number(m[2]), context: text.slice(Math.max(0, (m.index ?? 0) - 90), (m.index ?? 0) + m[0].length + 90) });
+  }
+  if (defaultRepo) for (const m of text.matchAll(patterns[1])) {
+    const key = `${defaultRepo}#${m[1]}`;
+    if (![...found.keys()].some((k) => k.endsWith(`#${m[1]}`)))
+      found.set(key, { repo: defaultRepo, number: Number(m[1]), context: text.slice(Math.max(0, (m.index ?? 0) - 90), (m.index ?? 0) + m[0].length + 90) });
+  }
+  for (const ref of [...found.values()].slice(0, 6)) {
+    const id = `${ref.repo}#${ref.number}`;
+    const st = await checkLinkedItem(id, timeoutMs);
+    if (st.state === "unknown") {
+      // A gh outage is not a mismatch; a missing issue is.
+      if (/not found|404|could not resolve/i.test(st.detail)) out.mismatches.push(`${id} does not exist on GitHub (${st.detail})`);
+      else out.facts.push(`${id} — unverifiable right now (${st.detail})`);
+      continue;
+    }
+    out.facts.push(`${id} is ${st.state.toUpperCase()} — "${st.detail}"`);
+    const ctx = ref.context;
+    const claimsClosed = new RegExp(`#${ref.number}[^.;]{0,60}\\b(closed|done|resolved|merged|complete[d]?)\\b|\\b(closed|resolved)\\b[^.;]{0,40}#${ref.number}`, "i").test(ctx);
+    const claimsOpen = new RegExp(`#${ref.number}[^.;]{0,60}\\b(open|unresolved|still failing|not done)\\b`, "i").test(ctx);
+    if (claimsClosed && st.state === "open") { out.mismatches.push(`reason treats #${ref.number} as closed/done; GitHub says OPEN — "${st.detail}"`); continue; }
+    if (claimsOpen && st.state === "closed") { out.mismatches.push(`reason treats #${ref.number} as open; GitHub says CLOSED — "${st.detail}"`); continue; }
+    // Descriptive phrase attached to the ref: "… <phrase> (#N)", "#N (<phrase>)",
+    // "#N — <phrase>", or a quoted phrase next to the ref.
+    const phrase =
+      ctx.match(new RegExp(`([A-Za-z][^.;:()]{12,80}?)\\s*\\(?#${ref.number}\\b`))?.[1] ??
+      ctx.match(new RegExp(`#${ref.number}\\s*(?:\\(|—|--|-|:)\\s*([^.;()]{12,80})`))?.[1] ?? "";
+    const words = (x: string) => new Set(x.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3 && !STOPWORDS.has(w) && !/^\d+$/.test(w)));
+    const pw = words(phrase.replace(/#\d+/g, " "));
+    const tw = words(st.detail);
+    if (pw.size >= 3 && tw.size > 0 && ![...pw].some((w) => tw.has(w) || [...tw].some((t) => t.startsWith(w.slice(0, 5)) || w.startsWith(t.slice(0, 5)))))
+      out.mismatches.push(`reason describes #${ref.number} as "${phrase.trim().slice(0, 90)}"; the real issue is ${st.state.toUpperCase()} — "${st.detail}"`);
+  }
+  return out;
+}

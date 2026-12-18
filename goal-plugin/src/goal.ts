@@ -44,9 +44,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import {
-  getGoal, saveGoal, deleteGoal, listGoalsForAgent, newGoalRow, statusLine,
-  type GoalRow, type GoalEntry, type PendingRequest,
+  getGoal, resolveGoal, saveGoal, deleteGoal, listGoalsForAgent, newGoalRow, statusLine,
+  unprocessedDirectives, markDirectiveProcessed, countDirectivePush,
+  type GoalRow, type GoalEntry, type PendingRequest, type Charter,
 } from "./registry.js";
+import { checkLinkedWork, verifyMergedPr, checkIssueRefs } from "./nudge.js";
+import { pushContext, stripPushContext, chargeBudget, budgetState } from "./charter.js";
 import { judgeGoal, type JudgeOptions } from "./judge.js";
 import { pushContinuation, type PushOptions } from "./push.js";
 import { buildContinuationPrompt, buildEscalationPrompt } from "./prompts.js";
@@ -98,6 +101,15 @@ export interface GoalConfig {
    * pushed by the in-plugin sweeper. */
   idleWakeMinutes: number;
   dryRun: boolean;
+  /** Staff-agent charters (TDD 2026-12-18). Empty = legacy mode: agents
+   * declare their own goals. Non-empty = exactly these agents have goals,
+   * compiled from config; workers and personal agents get no rows. */
+  charters: Charter[];
+  /** Den's sender ids per channel (Slack U…, Telegram numeric). Directives
+   * are identified by sender id, never by text heuristics. */
+  ownerSenderIds: string[];
+  /** Plugin-caused requests per agent per UTC day before pushes stretch to hourly. */
+  dailyRequestBudget: number;
 }
 
 export const DEFAULT_CONFIG: GoalConfig = {
@@ -126,6 +138,9 @@ export const DEFAULT_CONFIG: GoalConfig = {
   minPushIntervalSeconds: 600,
   idleWakeMinutes: 45,
   dryRun: false,
+  charters: [],
+  ownerSenderIds: [],
+  dailyRequestBudget: 100,
 };
 
 export type ToolResult = { ok: boolean; error?: string; [k: string]: unknown };
@@ -161,6 +176,10 @@ export function goalView(g: GoalRow | null): Record<string, unknown> {
       requested_at: g.pendingRequest.requestedAt,
     };
   }
+  if (g.repo) view.repo = g.repo;
+  view.milestone = g.milestone;
+  view.daily_budget = { day: g.budgetDay, used: g.budgetUsed, limit: g.budgetLimit || null };
+  view.session_key = g.sessionKey;
   if (g.lastDenial) view.last_denial = g.lastDenial;
   if (g.waitingReason) view.waiting = g.waitingReason;
   view.status_line = statusLine(g);
@@ -214,6 +233,9 @@ export interface GoalActionParams {
   human_category?: string;
   human_decision?: string;
   wait_for_seconds?: number;
+  // Charter end state:
+  directive_id?: string;
+  note?: string;
 }
 
 function clearWakeFields(g: GoalRow): void { g.nextWakeAt = 0; g.wakePrompt = ""; g.wakeReason = ""; }
@@ -296,6 +318,43 @@ export function applyWaitRequest(g: GoalRow, req: PendingRequest): void {
   g.wakePrompt = "";
 }
 
+/** Charter and user-set goals are both Den's: the agent cannot edit, close,
+ * clear, or delete either one (TDD gap 6). */
+export function isProtected(g: GoalRow): boolean {
+  return g.source === "user" || g.source === "charter";
+}
+function protectedRefusal(g: GoalRow, what: string): string {
+  return g.source === "charter"
+    ? `this is your charter goal — Den owns the objective in plugin config, so ${what} is refused here. Work the milestone, propose the next one, or flag a conflict in a directive note; Den edits the charter when he wants the objective itself changed`
+    : `the current goal was set by the user; ${what} is refused — the user changes it`;
+}
+
+/**
+ * Static done gate (TDD §5 / acceptance 4): a milestone (or legacy goal)
+ * with linked work cannot be done while a linked issue is open or
+ * unverifiable, unless the claim cites a merged PR static code verifies.
+ * No reflector call decides this.
+ */
+export async function staticDoneGate(
+  g: GoalRow, claimText: string,
+): Promise<{ ok: boolean; reason: string }> {
+  const linked = g.milestone?.linkedTaskIds?.length ? g.milestone.linkedTaskIds : g.linkedTaskIds;
+  if (linked.length === 0) {
+    return g.source === "charter"
+      ? { ok: false, reason: "no milestone with linked issues — a charter objective never auto-completes, and a milestone without linked work has nothing static code can verify" }
+      : { ok: true, reason: "no linked work to check" };
+  }
+  const states = await checkLinkedWork(linked, 30_000);
+  const bad = states.filter((i) => i.state !== "closed");
+  if (bad.length === 0) return { ok: true, reason: `every linked issue is closed (${linked.join(", ")})` };
+  const pr = await verifyMergedPr(claimText, g.repo);
+  if (pr) return { ok: true, reason: `linked work not all closed, but the cited PR verifies merged: ${pr}` };
+  return {
+    ok: false,
+    reason: `static code rejects done: linked work is not closed — ${bad.map((i) => `${i.id} (${i.state.toUpperCase()}${i.detail ? `, "${i.detail}"` : ""})`).join("; ")} — and no merged PR in the claim verifies via gh`,
+  };
+}
+
 /** Append an audit entry to a goal row. Caller saves. */
 export function addGoalEntry(g: GoalRow, title: string, description: string): void {
   g.entries = [
@@ -320,8 +379,62 @@ export async function handleGoalAction(
   const action = (params.action || "").trim();
 
   if (action === "get") {
-    const g = getGoal(db, sessionKey);
-    return ok(goalView(g));
+    // Agent-keyed (TDD §2): Tony in a Slack thread sees the same goal as
+    // Tony in main. Pushes still go only to the canonical main session.
+    const g = resolveGoal(db, sessionKey, agentId);
+    const view = goalView(g);
+    if (g) {
+      const dirs = unprocessedDirectives(db, g.agentId);
+      if (dirs.length > 0) view.unprocessed_directives = dirs.map((d) => ({
+        directive_id: d.id, text: d.text, at: new Date(d.createdAt).toISOString(),
+        channel: d.channel, session: d.sessionKey, included_pushes: d.includedPushes,
+      }));
+    }
+    return ok(view);
+  }
+
+  if (action === "milestone") {
+    const g = resolveGoal(db, sessionKey, agentId);
+    if (!g) return fail("no goal — milestones sit under a charter objective");
+    if (isReflectorSession(sessionKey)) return fail("reflector sessions validate milestones; they do not propose them");
+    const title = (params.title || params.objective || "").trim();
+    const criteria = (params.acceptance_criteria || "").trim();
+    const ids = Array.isArray(params.task_ids) ? params.task_ids.filter((t) => typeof t === "string" && t.trim()) : [];
+    if (title.length < MIN_OBJECTIVE_CHARS) return fail("milestone needs a title: one board-sized outcome");
+    if (!criteria) return fail("milestone needs acceptance_criteria — the observable end state, with live proof");
+    if (ids.length === 0) return fail('milestone needs task_ids linked to real GitHub issues (["owner/repo#N", ...]) — a milestone static code cannot check does not stick');
+    if (g.milestone?.status === "proposed") return fail(`a milestone is already proposed and awaiting reflector validation: ${g.milestone.title}`, goalView(g));
+    if (g.milestone?.status === "active" && !params.replace) return fail(`milestone already active: ${g.milestone.title}. Finish it (complete, with the linked issues closed), or pass replace=true only when live evidence says it is the wrong milestone`, goalView(g));
+    // Static validation first: the issues must exist, and at least one must
+    // be open (an all-closed milestone is a victory lap, not work).
+    const states = await checkLinkedWork(ids, 30_000);
+    const unknown = states.filter((i) => i.state === "unknown");
+    if (unknown.length > 0) return fail(`milestone refused by static code: linked work unverifiable — ${unknown.map((i) => `${i.id} (${i.detail})`).join("; ")}. Read the live board and link real issues`);
+    if (states.every((i) => i.state === "closed")) return fail("milestone refused by static code: every linked issue is already closed. Pick the highest unblocked OPEN outcome");
+    g.milestone = { title, criteria, linkedTaskIds: ids, status: "proposed", proposedAt: Date.now() };
+    g.linkedTaskIds = ids;
+    g.lastLinkedSig = "";
+    addGoalEntry(g, "milestone proposed", `${title} — ${criteria} [${ids.join(", ")}]`);
+    saveGoal(db, g);
+    return ok({
+      milestone_proposed: true,
+      note: "static code verified the linked issues exist; the reflector now validates the milestone against live issue states. Work it in this same turn — do not wait idle for the verdict",
+      linked: states.map((i) => `${i.id} ${i.state.toUpperCase()} — ${i.detail}`),
+      ...goalView(g),
+    });
+  }
+
+  if (action === "directive_done") {
+    const g = resolveGoal(db, sessionKey, agentId);
+    if (!g) return fail("no goal for this agent");
+    const id = (params.directive_id || "").trim();
+    const note = (params.note || params.reason || "").trim();
+    if (!id) return fail("directive_done needs directive_id (from the push or goal get)");
+    if (!note) return fail("directive_done needs a note on what you actually did — never mark one processed without acting on it");
+    if (!markDirectiveProcessed(db, g.agentId, id, note)) return fail(`no unprocessed directive ${JSON.stringify(id)} for this agent (already processed, or a wrong id)`);
+    addGoalEntry(g, "directive processed", `${id}: ${note}`);
+    saveGoal(db, g);
+    return ok({ directive_processed: true, directive_id: id, ...goalView(g) });
   }
 
   if (action === "create") {
@@ -331,15 +444,22 @@ export async function handleGoalAction(
     if (isReflectorSession(sessionKey)) {
       return fail("reflector sessions do not own goals; they grade other sessions' goals and record verdicts with action=verdict");
     }
+    if (cfg.charters.length > 0) {
+      // Charter mode (TDD §1/§7): staff agents get their row from config,
+      // workers and personal agents get no rows at all. Nobody creates.
+      return cfg.charters.some((c) => c.agentId === agentId)
+        ? fail("your goal comes from your charter in plugin config — the plugin ensures the row deterministically, so create is not yours to call. Call get, then propose a milestone from the live board")
+        : fail("this agent has no charter, so it has no goal row — workers get tasks on GitHub issues, and personal agents are driven by their cron jobs");
+    }
     const objective = (params.objective || "").trim();
     if (objective.length < MIN_OBJECTIVE_CHARS || objective.length > MAX_OBJECTIVE_CHARS) {
       return fail(`objective must be ${MIN_OBJECTIVE_CHARS}–${MAX_OBJECTIVE_CHARS} chars`);
     }
-    const existing = getGoal(db, sessionKey);
-    if (existing && existing.source === "user" && !params.replace) {
+    const existing = resolveGoal(db, sessionKey, agentId);
+    if (existing && isProtected(existing) && !params.replace) {
       return fail("the current goal was set by the user; it cannot be replaced by the agent — the user clears it", goalView(existing));
     }
-    if (existing && existing.source === "user" && params.replace) {
+    if (existing && isProtected(existing) && params.replace) {
       return fail("the current goal was set by the user; it cannot be replaced by the agent — the user clears it", goalView(existing));
     }
     if (existing && existing.status === "waiting" && existing.source === "agent" && !params.replace) {
@@ -401,7 +521,7 @@ export async function handleGoalAction(
   if (action === "link") {
     const ids = Array.isArray(params.task_ids) ? params.task_ids.filter((t) => typeof t === "string") : [];
     if (ids.length === 0) return fail("link needs task_ids");
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return fail("no goal to link cards to");
     g.linkedTaskIds = [...new Set([...g.linkedTaskIds, ...ids])];
     saveGoal(db, g);
@@ -409,10 +529,23 @@ export async function handleGoalAction(
   }
 
   if (action === "complete") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return fail("no goal to complete");
     const evidence = (params.evidence || "").trim();
     if (evidence.length < MIN_OBJECTIVE_CHARS) return fail("complete needs evidence that the outcome exists");
+    if (g.source === "charter" && g.milestone?.status !== "active") {
+      return fail(g.milestone
+        ? "your milestone is still proposed (reflector validation pending) — complete applies to the active milestone, and the charter objective itself never auto-completes"
+        : "no active milestone to complete. The charter objective never auto-completes: propose a milestone from the live board first", goalView(g));
+    }
+    // Static gate BEFORE any reflector call (acceptance 4).
+    const gate = await staticDoneGate(g, evidence);
+    if (!gate.ok) {
+      addGoalEntry(g, "done claim rejected by static code", gate.reason);
+      g.lastDenial = `complete claim rejected by static code: ${gate.reason}`;
+      saveGoal(db, g);
+      return fail(gate.reason + ". The goal stays active; close the linked work for real, or cite the merged PR", goalView(g));
+    }
     if (cfg.reflectorEnabled) {
       // Reflector gate (2026-11-19): a completion claim no longer closes
       // the goal on the spot. The request is recorded; the plugin sends
@@ -453,7 +586,7 @@ export async function handleGoalAction(
   }
 
   if (action === "wait") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g || g.status !== "active") return fail("no active goal to wait on");
     const on = (params.on || "").trim().toLowerCase();
     const reason = (params.reason || "").trim();
@@ -543,7 +676,7 @@ export async function handleGoalAction(
   }
 
   if (action === "resume") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return fail("no goal to resume");
     if (g.status !== "waiting" && g.status !== "paused") {
       return fail(`goal is ${g.status}, not waiting/paused — nothing to resume`, goalView(g));
@@ -561,8 +694,9 @@ export async function handleGoalAction(
   }
 
   if (action === "clear") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return ok({ cleared: false, goal: null });
+    if (isProtected(g)) return fail(protectedRefusal(g, "clearing it"), goalView(g));
     g.status = "cancelled";
     saveGoal(db, g);
     return ok({ cleared: true });
@@ -592,13 +726,11 @@ export async function handleGoalAction(
   }
 
   if (action === "update") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return fail("no goal to update");
     // Same overwrite protection as create: a user-set goal can only be
     // changed by the user/operator via setUserGoal.
-    if (g.source === "user") {
-      return fail("the current goal was set by the user; it cannot be changed by the agent — the user changes it", goalView(g));
-    }
+    if (isProtected(g)) return fail(protectedRefusal(g, "editing objective/criteria"), goalView(g));
     const hasObjective = typeof params.objective === "string" && params.objective.trim().length > 0;
     const hasCriteria = typeof params.acceptance_criteria === "string";
     const hasVerification = typeof params.verification === "string";
@@ -628,7 +760,7 @@ export async function handleGoalAction(
   }
 
   if (action === "set_status") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return fail("no goal to change status on");
     const status = (params.status || "").trim().toLowerCase();
     if (status !== "active" && status !== "completed") {
@@ -640,6 +772,7 @@ export async function handleGoalAction(
     // changed by the user. Exception: the user already cleared it (status
     // cancelled) — the goal is released, so the agent may reopen it.
     // To finish a user-set goal, use `complete` (audited), not set_status.
+    if (g.source === "charter") return fail(protectedRefusal(g, "set_status"), goalView(g));
     if (g.source === "user" && g.status !== "cancelled") {
       return fail("the current goal was set by the user; its status can only be changed by the user — use complete (audited) to finish it", goalView(g));
     }
@@ -661,7 +794,7 @@ export async function handleGoalAction(
   }
 
   if (action === "create_entry") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return fail("no goal to add an entry to");
     const title = (params.title || "").trim();
     if (!title) return fail("create_entry needs title");
@@ -680,7 +813,7 @@ export async function handleGoalAction(
   }
 
   if (action === "update_entry") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return fail("no goal to update an entry on");
     const id = (params.update_id || "").trim();
     if (!id) return fail("update_entry needs update_id");
@@ -705,7 +838,7 @@ export async function handleGoalAction(
   }
 
   if (action === "delete_entry") {
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return fail("no goal to delete an entry from");
     const id = (params.update_id || "").trim();
     if (!id) return fail("delete_entry needs update_id");
@@ -723,13 +856,11 @@ export async function handleGoalAction(
     if (params.confirm !== true) {
       return fail("delete removes the goal permanently — pass confirm=true to confirm; finished goals should use set_status completed instead");
     }
-    const g = getGoal(db, sessionKey);
+    const g = resolveGoal(db, sessionKey, agentId);
     if (!g) return ok({ deleted: false, goal: null });
     // Same protection as create: the agent never deletes a user-set goal.
-    if (g.source === "user") {
-      return fail("the current goal was set by the user; it cannot be deleted by the agent — the user clears it", goalView(g));
-    }
-    deleteGoal(db, sessionKey);
+    if (isProtected(g)) return fail(protectedRefusal(g, "deleting it"), goalView(g));
+    deleteGoal(db, g.sessionKey);
     return ok({ deleted: true });
   }
 
@@ -817,6 +948,7 @@ export async function evaluateTurnEnd(
   if (!response) return { action: "skipped", reason: "empty response (nothing to evaluate)" };
 
   // Judge (separate model call). ALL goals, agent goals included.
+  chargeBudget(g, db);
   const judge = await judgeFn(
     {
       goal: g.goal,
@@ -938,9 +1070,23 @@ export async function pushOrSchedule(
   opts: { reason: string; notBefore?: number; failureLevel?: number },
 ): Promise<TurnEndDecision> {
   const now = Date.now();
+  // Every push is self-contained (TDD gap 13): strip any older context
+  // block, attach the current milestone + Den's unprocessed directives
+  // verbatim. A wake stored hours ago therefore never carries stale
+  // directives, and the session can reset without losing the goal.
+  const ctx = pushContext(db, g);
+  prompt = ctx.block ? `${stripPushContext(prompt)}\n\n${ctx.block}` : stripPushContext(prompt);
+  // Daily budget (TDD §6): at budget, pushes stretch to hourly instead of
+  // stopping, so the shared free cap stops being a surprise the loop
+  // discovers by dying.
+  const budget = budgetState(g, cfg.dailyRequestBudget);
+  const minIntervalMs = budget.atBudget
+    ? Math.max(cfg.minPushIntervalSeconds * 1000, 3600_000)
+    : cfg.minPushIntervalSeconds * 1000;
+  if (budget.atBudget) opts = { ...opts, reason: `${opts.reason} [daily budget ${budget.used}/${budget.limit} reached — hourly pacing]` };
   const earliest = Math.max(
     opts.notBefore ?? 0,
-    g.lastPushAt ? g.lastPushAt + cfg.minPushIntervalSeconds * 1000 : 0,
+    g.lastPushAt ? g.lastPushAt + minIntervalMs : 0,
   );
   if (earliest > now + 5_000) {
     scheduleWake(g, earliest, opts.reason, prompt);
@@ -951,8 +1097,10 @@ export async function pushOrSchedule(
     };
   }
   clearWake(g);
+  chargeBudget(g);
   saveGoal(db, g);
   if (cfg.dryRun) return { action: "pushed", reason: `DRY RUN — would push (${opts.reason})` };
+  countDirectivePush(db, ctx.directiveIds);
   const pushed = await pushContinuation(agentId, g.sessionKey, prompt, pushOpts);
   // Re-read: the push can take a while and another path may have updated
   // the row (pending eval, wait request). Never write a stale row back.
@@ -1016,7 +1164,63 @@ export async function applyTurnVerdict(
   g.lastReason = judge.reason;
   g.consecutiveParseFailures = judge.parseFailed ? g.consecutiveParseFailures + 1 : 0;
 
+  // Issue-ref check (TDD §5, the #6210 case): a verdict reason that names
+  // an issue gets checked against the real title/state. A mismatch means
+  // the loop's picture is wrong, so the verdict does not stand — it becomes
+  // a stall escalation carrying the real facts. Bare refs with no
+  // description are judged on state only.
+  if (g.repo || /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+/.test(judge.reason)) {
+    const refs = await checkIssueRefs(judge.reason, g.repo);
+    if (refs.mismatches.length > 0) {
+      g.consecutiveStalled += 1;
+      g.lastVerdict = "continue";
+      g.lastReason = `verdict downgraded by static issue-ref check: ${refs.mismatches.join("; ")}`;
+      addGoalEntry(g, "verdict downgraded (issue-ref mismatch)", `${g.lastReason}. Original verdict: ${judge.verdict} — ${judge.reason}`);
+      return {
+        ...(await pushOrSchedule(db, g, agentId,
+          `${escalationFor(g)}\n\n[goal plugin] YOUR PICTURE IS WRONG — static code checked the issues the last verdict named against GitHub:\n` +
+          refs.mismatches.map((m) => `- MISMATCH: ${m}`).join("\n") +
+          (refs.facts.length ? `\nReal state:\n${refs.facts.map((f) => `- ${f}`).join("\n")}` : "") +
+          "\nDo not repeat the wrong claim. Re-read those issues live, name in one line what was wrong, then act on the corrected picture.",
+          cfg, pushOpts, { reason: `issue-ref mismatch stall escalation: ${refs.mismatches[0]}`, failureLevel: Math.max(g.consecutiveStalled, 1) })),
+        verdict: "continue",
+      };
+    }
+  }
+
   if (judge.verdict === "done") {
+    // Static code decides done, not the model (TDD §5): every linked issue
+    // closed, or a merged PR in the reason/response that gh verifies.
+    const gate = await staticDoneGate(g, `${judge.reason}\n${response}`);
+    if (!gate.ok) {
+      g.consecutiveStalled += 1;
+      g.lastVerdict = "continue";
+      g.lastReason = gate.reason;
+      addGoalEntry(g, "done verdict rejected by static code", `${gate.reason}. Reflector said: ${judge.reason}`);
+      return {
+        ...(await pushOrSchedule(db, g, agentId,
+          `${escalationFor(g)}\n\n[goal plugin] A done verdict was REJECTED by static code: ${gate.reason}. Linked work that is open is not done, whatever the prose says. Close it for real, with live proof.`,
+          cfg, pushOpts, { reason: `done rejected by static code: ${gate.reason}`, failureLevel: Math.max(g.consecutiveStalled, 1) })),
+        verdict: "continue",
+      };
+    }
+    if (g.source === "charter") {
+      // Milestone done; the objective never auto-completes. The next push
+      // asks for the next milestone (pushContext does that automatically).
+      const doneTitle = g.milestone?.title ?? "milestone";
+      addGoalEntry(g, "milestone done", `${doneTitle} — ${gate.reason}. Verdict: ${judge.reason}`);
+      g.milestone = null;
+      g.linkedTaskIds = [];
+      g.lastLinkedSig = "";
+      g.consecutiveStalled = 0;
+      g.turnsUsed += 1;
+      return {
+        ...(await pushOrSchedule(db, g, agentId,
+          `[goal plugin] Milestone done, verified by static code: "${doneTitle}" — ${gate.reason}.\nThe charter objective does not complete with it: ${g.goal}\nPropose the NEXT milestone from the live board in this turn, then start it.`,
+          cfg, pushOpts, { reason: `milestone done (${doneTitle}) — next milestone` })),
+        verdict: "done",
+      };
+    }
     g.status = "done";
     clearWake(g);
     saveGoal(db, g);

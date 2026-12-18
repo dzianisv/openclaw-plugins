@@ -77,6 +77,60 @@
           "type": "string"
         },
         "type": "array"
+      },
+      "charters": {
+        "description": "Staff-agent charters (TDD 2026-12-18): Den owns each objective here; the plugin compiles it into exactly one goal row per agent, deterministically. Workers and personal agents get no rows.",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "agentId",
+            "objective"
+          ],
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "objective": {
+              "type": "string"
+            },
+            "acceptanceCriteria": {
+              "type": "string"
+            },
+            "verification": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string",
+              "description": "owner/repo whose live board the reflector snapshot reads."
+            },
+            "sessionKey": {
+              "type": "string",
+              "description": "Canonical main session pushes land in. Default agent:<id>:main."
+            },
+            "dailyBudget": {
+              "type": "number"
+            }
+          }
+        }
+      },
+      "ownerSenderIds": {
+        "description": "Den's sender ids (Slack U\u2026, Telegram numeric). Directives are identified by sender id, never text heuristics.",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "dailyRequestBudget": {
+        "description": "Plugin-caused requests per agent per UTC day (pushes + reflector/judge calls) before pushes stretch to hourly. Default 100.",
+        "type": "number"
+      },
+      "minPushIntervalSeconds": {
+        "type": "number"
+      },
+      "idleWakeMinutes": {
+        "type": "number"
       }
     },
     "type": "object"

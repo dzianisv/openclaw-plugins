@@ -70,7 +70,9 @@ export function buildReflectorPrompt(input: {
   evalId: string;
   targetSessionKey: string;
   goal: GoalRow;
-  kind: "turn-end" | "wait" | "complete";
+  kind: "turn-end" | "wait" | "complete" | "milestone";
+  /** Live board snapshot block, fetched statically (evidence before prose). */
+  boardBlock?: string;
   claim?: string;
   response?: string;
   linkedStates: LinkedItemState[];
@@ -90,7 +92,18 @@ export function buildReflectorPrompt(input: {
   if (g.userAsk.trim()) lines.push(`Original user ask: ${truncate(g.userAsk.trim(), 800)}`);
   if (g.subgoals.length > 0) lines.push(`Additional criteria:\n${g.subgoals.map((s, i) => `- ${i + 1}. ${s}`).join("\n")}`);
   lines.push(`Goal status: ${g.status} · turns used ${g.turnsUsed}/${g.maxTurns} · last verdict: ${g.lastVerdict || "-"}`);
+  if (g.source === "charter") {
+    lines.push("This is a CHARTER goal: Den owns the objective and it never auto-completes. You grade the current MILESTONE. A done verdict means the milestone is done — static code will still reject it while a linked issue is open, so check the linked states below before ruling done.");
+    lines.push(g.milestone
+      ? `Milestone (${g.milestone.status}): ${g.milestone.title}\nMilestone criteria: ${g.milestone.criteria}\nMilestone linked work: ${g.milestone.linkedTaskIds.join(", ")}`
+      : "Milestone: NONE set yet. The agent's first job is proposing one from the live board; a turn that did not propose one has not moved.");
+  }
+  // Evidence first, prose second (TDD §5): the snapshot and linked states
+  // were fetched mechanically just now; the agent's text comes after them
+  // and loses every conflict with them.
+  if (input.boardBlock) lines.push("", input.boardBlock);
   lines.push(linkedBlock(input.linkedStates));
+  lines.push("Static code also checks every issue number your reason names against the real title/state. Name issues only as the snapshot shows them — an invented description (the #6210 case) downgrades your verdict to a stall escalation.");
 
   if (input.kind === "turn-end") {
     lines.push(
@@ -102,6 +115,15 @@ export function buildReflectorPrompt(input: {
       '- "wait": not done, but the next step is genuinely to wait for async work (give wait_for_seconds).',
       "",
       `The working agent's last response:\n${truncate((input.response || "").trim(), 4000)}`,
+    );
+  } else if (input.kind === "milestone") {
+    lines.push(
+      "",
+      "TASK — validate the PROPOSED MILESTONE above against the live issue states. Static code already verified the linked issues exist and at least one is open. Decide:",
+      '- APPROVE (decision "approve", verdict "continue") if it is one board-sized outcome, it maps to the charter objective, the linked issues are the real work (not padding), and nothing clearly higher-priority and unblocked on the snapshot is being skipped without a reason.',
+      '- DENY (decision "deny") if it is vague, oversized, linked to the wrong issues, or skips the obvious top unblocked item. Name the milestone it should be instead, with issue numbers from the snapshot.',
+      "",
+      `The agent's proposal:\n${truncate((input.claim || "").trim(), 2000)}`,
     );
   } else if (input.kind === "wait") {
     lines.push(

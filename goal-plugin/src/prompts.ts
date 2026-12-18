@@ -234,4 +234,9 @@ export const GOAL_TOOL_DESCRIPTION =
   "`verdict` is reflector-only: a goal-reflect session records its ruling (verdict, plus " +
   "decision=approve|deny for wait/complete requests, reason citing evidence) on the pending " +
   "evaluation named by target_session_key + eval_id; working sessions cannot call it. " +
+  "CHARTER GOALS (source=charter): Den owns your objective in plugin config and the plugin ensures the row — you never create, edit, close, clear, or delete it, and the objective never auto-completes. " +
+  "Your level is the MILESTONE: `milestone` (title, acceptance_criteria, task_ids=[\"owner/repo#N\"]) proposes one board-sized outcome linked to real open issues; static code checks the issues and the reflector validates it against the live board before it sticks. " +
+  "`complete` then claims the MILESTONE, and static code rejects it while a linked issue is open unless your evidence cites a merged PR it can verify. Milestone done means you propose the next one. " +
+  "Directives Den sends in ANY session arrive verbatim in your main-session pushes and in `get`; they outrank your plan. After acting on one, call `directive_done` (directive_id, note=what you did). " +
+  "`get` resolves by agent, so every session of yours sees the same goal; pushes land only in main. Workers have no goal rows — they get tasks on issues. " +
   "Muse's delete_briefing has no equivalent here and is not available.";
