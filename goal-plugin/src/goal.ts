@@ -135,12 +135,18 @@ export const DEFAULT_CONFIG: GoalConfig = {
   reflectorEnabled: true,
   pushRoute: "api",
   verdictTimeoutSeconds: 900,
-  minPushIntervalSeconds: 600,
-  idleWakeMinutes: 45,
+  // Cadence (2026-12-21, Den: "lets improve cadence"): the shared free
+  // OpenRouter quota is 1,000 req/day for every agent on the account and
+  // a lead turn costs ~15 requests. At the old 600s push floor the two
+  // charter loops + heartbeats burned it by midday two days running.
+  // 2h push floor + 12 pushes/day/agent budget + 4h at-budget stretch
+  // projects to ~700 req/day, reserving ~30% for Den's own conversations.
+  minPushIntervalSeconds: 7200,
+  idleWakeMinutes: 240,
   dryRun: false,
   charters: [],
   ownerSenderIds: [],
-  dailyRequestBudget: 100,
+  dailyRequestBudget: 12,
 };
 
 export type ToolResult = { ok: boolean; error?: string; [k: string]: unknown };
@@ -1000,7 +1006,7 @@ export async function evaluateTurnEnd(
  * only pause that stays paused is one a human asked for
  * (pausedBy="human", goal-admin pause).
  */
-export const BACKOFF_MINUTES = [10, 20, 40, 60, 120];
+export const BACKOFF_MINUTES = [120, 240, 480, 480, 480];
 
 export function backoffMs(level: number): number {
   const i = Math.min(Math.max(level - 1, 0), BACKOFF_MINUTES.length - 1);
@@ -1076,14 +1082,14 @@ export async function pushOrSchedule(
   // directives, and the session can reset without losing the goal.
   const ctx = pushContext(db, g);
   prompt = ctx.block ? `${stripPushContext(prompt)}\n\n${ctx.block}` : stripPushContext(prompt);
-  // Daily budget (TDD §6): at budget, pushes stretch to hourly instead of
+  // Daily budget (TDD §6): at budget, pushes stretch to 4h instead of
   // stopping, so the shared free cap stops being a surprise the loop
   // discovers by dying.
   const budget = budgetState(g, cfg.dailyRequestBudget);
   const minIntervalMs = budget.atBudget
-    ? Math.max(cfg.minPushIntervalSeconds * 1000, 3600_000)
+    ? Math.max(cfg.minPushIntervalSeconds * 1000, 4 * 3600_000)
     : cfg.minPushIntervalSeconds * 1000;
-  if (budget.atBudget) opts = { ...opts, reason: `${opts.reason} [daily budget ${budget.used}/${budget.limit} reached — hourly pacing]` };
+  if (budget.atBudget) opts = { ...opts, reason: `${opts.reason} [daily budget ${budget.used}/${budget.limit} reached — 4h pacing]` };
   const earliest = Math.max(
     opts.notBefore ?? 0,
     g.lastPushAt ? g.lastPushAt + minIntervalMs : 0,
@@ -1253,7 +1259,7 @@ export async function applyTurnVerdict(
       return {
         ...(await pushOrSchedule(db, g, agentId,
           `${continuationFor(g)}\n\n[goal plugin] Last verdict: blocked — ${judge.reason}\nRe-check that blocker with live evidence first. If it still holds, do not stop: pick the next unblocked item toward the goal and produce a concrete artifact for it (PR/commit link or an issue comment with exact evidence).`,
-          cfg, pushOpts, { reason: `blocked re-check: ${judge.reason}`, notBefore: Date.now() + 60 * 60_000 })),
+          cfg, pushOpts, { reason: `blocked re-check: ${judge.reason}`, notBefore: Date.now() + 240 * 60_000 })),
         verdict: "blocked",
       };
     }

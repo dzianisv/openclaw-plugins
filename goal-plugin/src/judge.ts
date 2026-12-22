@@ -165,6 +165,18 @@ async function runModelViaCli(opts: JudgeOptions, model: string, prompt: string)
   return extractModelText(stdout);
 }
 
+/**
+ * Daily free-quota exhaustion (OpenRouter `free-models-per-day`): every
+ * model on the account shares the same 1,000 req/day cap, so rotating
+ * through the fallback chain on this error only multiplies the waste
+ * (3 attempts for one dead quota). Stop the chain on the first such
+ * error; the caller schedules the quota wake at the 00:00 UTC reset.
+ * Pool-level 429s (one upstream saturated, another serving) still rotate.
+ */
+export function isDailyQuotaError(text: string): boolean {
+  return /free-models-per-day|per-day|daily.*(quota|limit)|quota.*(exhaust|exceeded)/i.test(text || "");
+}
+
 export async function judgeGoal(input: JudgePromptInput, opts: JudgeOptions): Promise<JudgeResult> {
   const userPrompt = buildJudgeUserPrompt(input);
   const prompt = `${JUDGE_SYSTEM_PROMPT}\n\n${userPrompt}`;
@@ -181,7 +193,9 @@ export async function judgeGoal(input: JudgePromptInput, opts: JudgeOptions): Pr
     try {
       raw = opts.runModel ? await opts.runModel(model) : await runModelViaCli(opts, model, prompt);
     } catch (err) {
-      failures.push(`${model}: ${err instanceof Error ? err.message : String(err)}`.slice(0, 200));
+      const msg = err instanceof Error ? err.message : String(err);
+      failures.push(`${model}: ${msg}`.slice(0, 200));
+      if (isDailyQuotaError(msg)) break;
       continue;
     }
     if (!raw.trim()) {
