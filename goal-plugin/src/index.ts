@@ -37,7 +37,7 @@ import {
   insertDirective, unprocessedDirectives,
   type GoalRow, type ReflectorVerdict,
 } from "./registry.js";
-import { parseCharters, ensureCharters, chargeBudget, budgetState } from "./charter.js";
+import { parseCharters, ensureCharters, chargeBudget, budgetState, nextQuotaReset } from "./charter.js";
 import { createHash } from "node:crypto";
 import {
   evaluateTurnEnd, applyTurnVerdict, applyWaitRequest, addGoalEntry,
@@ -53,7 +53,7 @@ import {
   detectBlockerClaim, fetchBoardSnapshot, boardSnapshotBlock,
   type LinkedItemState,
 } from "./nudge.js";
-import { judgeGoal, type JudgeOptions } from "./judge.js";
+import { judgeGoal, isDailyQuotaError, type JudgeOptions } from "./judge.js";
 import { type PushOptions, type ScheduleTurnFn } from "./push.js";
 import {
   reflectorSessionKey, isReflectorSession, buildReflectorPrompt, parseReflectorVerdict,
@@ -542,6 +542,13 @@ export default definePluginEntry({
       payload: { response?: string; claim?: string },
     ): Promise<"dispatched" | "queued" | "duplicate" | "unavailable"> => {
       if (!reflectorActive || !scheduleTurn) return "unavailable";
+      // Hard gates (2026-12-22): a reflector eval is a model call. While
+      // the goal is quota-parked or at its daily budget, dispatch nothing
+      // — the caller leaves the work pending and the reset/day-roll wake
+      // retries it. Returning "queued" without recording a pendingEval
+      // keeps the sweeper from spinning on a row it cannot dispatch.
+      if (goal.quotaBlockedUntil > Date.now()) return "queued";
+      if (budgetState(goal, cfg.dailyRequestBudget).atBudget) return "queued";
       if (reflectorState.dispatching.has(goal.sessionKey)) return "queued";
       reflectorState.dispatching.add(goal.sessionKey);
       try {
@@ -599,6 +606,13 @@ export default definePluginEntry({
           // sweeper in the committing instance re-dispatches from the
           // row. Dropping the eval here silently downgraded turn-end
           // grading to the one-shot judge (observed 2026-11-19).
+          // A daily-quota failure parks the goal in code (2026-12-22):
+          // every later push/eval/judge path checks quotaBlockedUntil.
+          if (isDailyQuotaError(r.detail)) {
+            withEval.quotaBlockedUntil = Math.max(withEval.quotaBlockedUntil, nextQuotaReset());
+            saveGoal(getDb(), withEval);
+            log(`reflector: ${goal.sessionKey} quota-parked until ${new Date(withEval.quotaBlockedUntil).toISOString()} (dispatch hit the daily quota)`);
+          }
           log(`reflector: dispatch queued for ${goal.sessionKey} (kind=${kind}): ${r.detail}`);
           return "queued";
         }
@@ -816,6 +830,11 @@ export default definePluginEntry({
       // dispatch — and once overwrote a live reflector eval (2026-11-19).
       // The sweeper re-enters here after the grace window.
       if (reflectorActive && Date.now() - (goal.pendingRequest.requestedAt || 0) < 90_000) return;
+      // Hard gates (2026-12-22): the one-shot judge is a model call too.
+      // Quota-parked or at-budget: leave the request pending; the
+      // reset/day-roll wake retries it.
+      if (goal.quotaBlockedUntil > Date.now()) return;
+      if (budgetState(goal, cfg.dailyRequestBudget).atBudget) return;
       const req = goal.pendingRequest;
       // Mechanical evidence gate (static evidence first, then the judge):
       // a wait/complete request can never be approved while linked work is
@@ -1027,7 +1046,7 @@ export default definePluginEntry({
           // before 2026-12-18). Push it; the min interval paces repeats.
           if (goal.status === "active" && !goal.nextWakeAt && isIdle(goal)) {
             const b = budgetState(goal, cfg.dailyRequestBudget);
-            if (b.atBudget) log(`sweeper: ${goal.agentId} at daily budget ${b.used}/${b.limit} — pushes stretched to hourly, not stopped`);
+            if (b.atBudget) log(`sweeper: ${goal.agentId} at daily budget ${b.used}/${b.limit} — hard stop, pushOrSchedule wakes at day roll`);
             await nudgeGoal(goal, "periodic");
           }
         }
@@ -1145,6 +1164,34 @@ export default definePluginEntry({
     const seenRuns = new Set<string>();
     const turnEndQueue = new PerSessionQueue();
     api.on("agent_end", (event, ctx) => {
+      const sessionKey =
+        (readField(ctx, "sessionKey") as string | undefined) ??
+        (readField(event, "sessionKey") as string | undefined) ??
+        "";
+      // Heartbeat invisibility (2026-12-22, hard gate): heartbeat turns
+      // are invisible to the goal plugin — no stall increment, no wake
+      // reschedule, no reflector eval, no entry. Tony's heartbeat runs in
+      // his main session, so session key alone cannot separate it; core
+      // marks the turn instead. Detection mirrors core's own signals
+      // (verified in the 2026.11.2 dist): the hook ctx carries
+      // trigger="heartbeat" (buildAgentHookContext passes params.trigger
+      // through; core itself branches on trigger === "heartbeat"), a
+      // dedicated heartbeat session key ends ":heartbeat"
+      // (isHeartbeatSessionKey), and the internal wake transcript prompt
+      // is exactly "[OpenClaw heartbeat poll]"
+      // (INTERNAL_WAKE_TRANSCRIPT_PROMPTS.heartbeat). On Dec 22, 36
+      // no-tool heartbeat turns at a reverted 30m cadence raised Tony's
+      // stall counter 57→98 and pushed his goal wake +480m each time —
+      // config cadence alone could not protect the goal from this.
+      const trigger = readField(ctx, "trigger") ?? readField(event, "trigger");
+      if (
+        trigger === "heartbeat" ||
+        sessionKey.endsWith(":heartbeat") ||
+        extractLastUserText(readField(event, "messages")).includes("[OpenClaw heartbeat poll]")
+      ) {
+        log(`turn-end: heartbeat turn ignored for ${sessionKey || "(no session)"} — goal state untouched`);
+        return;
+      }
       // Synchronous dedup + session-key read: two identical runIds firing
       // back-to-back must not both enter the queue.
       const runId = readField(ctx, "runId") ?? readField(event, "runId");
@@ -1157,10 +1204,6 @@ export default definePluginEntry({
           if (oldest) seenRuns.delete(oldest);
         }
       }
-      const sessionKey =
-        (readField(ctx, "sessionKey") as string | undefined) ??
-        (readField(event, "sessionKey") as string | undefined) ??
-        "";
       if (!sessionKey || sessionKey.startsWith("cron_")) return;
       // Fire-and-forget: the hook budget bounds the await, not the work.
       // The queue runs the evaluation in the background, one at a time
@@ -1240,6 +1283,14 @@ export default definePluginEntry({
           const errText = [readField(event, "error"), readField(event, "errorMessage"), readField(ctx, "error")]
             .map((v) => (typeof v === "string" ? v : v ? JSON.stringify(v).slice(0, 500) : "")).join(" ");
           const quotaAt = quotaWakeAt(`${errText} ${lastResponse.slice(0, 500)}`, goal.consecutiveTransportFailures + 1);
+          // A daily-quota death parks the goal in code (2026-12-22):
+          // pushOrSchedule's hard quota gate reads quotaBlockedUntil, so
+          // no stall/idle/blocked/sweeper path can push or grade again
+          // until the reset — previously each path rediscovered the dead
+          // quota by burning more turns against it.
+          if (quotaAt && isDailyQuotaError(`${errText} ${lastResponse.slice(0, 500)}`)) {
+            goal.quotaBlockedUntil = Math.max(goal.quotaBlockedUntil, quotaAt);
+          }
           if (!lastResponse.trim() || quotaAt) {
             // The turn died (quota 429, transport, empty reply) instead of
             // finishing. Grading an error message is waste; the goal is

@@ -49,8 +49,8 @@ import {
   type GoalRow, type GoalEntry, type PendingRequest, type Charter,
 } from "./registry.js";
 import { checkLinkedWork, verifyMergedPr, checkIssueRefs } from "./nudge.js";
-import { pushContext, stripPushContext, chargeBudget, budgetState } from "./charter.js";
-import { judgeGoal, type JudgeOptions } from "./judge.js";
+import { pushContext, stripPushContext, chargeBudget, budgetState, nextBudgetReset } from "./charter.js";
+import { judgeGoal, isDailyQuotaError, type JudgeOptions } from "./judge.js";
 import { pushContinuation, type PushOptions } from "./push.js";
 import { buildContinuationPrompt, buildEscalationPrompt } from "./prompts.js";
 import { isReflectorSession } from "./reflector.js";
@@ -108,7 +108,8 @@ export interface GoalConfig {
   /** Den's sender ids per channel (Slack U…, Telegram numeric). Directives
    * are identified by sender id, never by text heuristics. */
   ownerSenderIds: string[];
-  /** Plugin-caused requests per agent per UTC day before pushes stretch to hourly. */
+  /** Plugin-caused requests per agent per UTC day. HARD STOP (2026-12-22):
+   * at the limit no push fires for any reason until the UTC day rolls. */
   dailyRequestBudget: number;
 }
 
@@ -139,7 +140,8 @@ export const DEFAULT_CONFIG: GoalConfig = {
   // OpenRouter quota is 1,000 req/day for every agent on the account and
   // a lead turn costs ~15 requests. At the old 600s push floor the two
   // charter loops + heartbeats burned it by midday two days running.
-  // 2h push floor + 12 pushes/day/agent budget + 4h at-budget stretch
+  // 2h push floor + 12/day/agent budget as a HARD stop in pushOrSchedule
+  // (the Dec 21 4h at-budget stretch let Monica reach 15/12 on Dec 22)
   // projects to ~700 req/day, reserving ~30% for Den's own conversations.
   minPushIntervalSeconds: 7200,
   idleWakeMinutes: 240,
@@ -953,6 +955,15 @@ export async function evaluateTurnEnd(
   const response = (lastResponse || "").trim();
   if (!response) return { action: "skipped", reason: "empty response (nothing to evaluate)" };
 
+  // Hard gates before the judge call (2026-12-22): grading costs a model
+  // request, so a quota-parked or at-budget goal is not graded at all —
+  // pushOrSchedule converts the continuation into the reset/day-roll wake.
+  if (g.quotaBlockedUntil > Date.now() || budgetState(g, cfg.dailyRequestBudget).atBudget) {
+    return pushOrSchedule(db, g, agentId, continuationFor(g), cfg, pushOpts, {
+      reason: "turn-end grading skipped — hard quota/budget gate",
+    });
+  }
+
   // Judge (separate model call). ALL goals, agent goals included.
   chargeBudget(g, db);
   const judge = await judgeFn(
@@ -1082,14 +1093,38 @@ export async function pushOrSchedule(
   // directives, and the session can reset without losing the goal.
   const ctx = pushContext(db, g);
   prompt = ctx.block ? `${stripPushContext(prompt)}\n\n${ctx.block}` : stripPushContext(prompt);
-  // Daily budget (TDD §6): at budget, pushes stretch to 4h instead of
-  // stopping, so the shared free cap stops being a surprise the loop
-  // discovers by dying.
+  // HARD quota gate (2026-12-22): a daily-quota 429 parks the goal until
+  // the 00:00 UTC reset (quotaBlockedUntil, set where the error is
+  // observed). While parked, no push fires for ANY reason — stall, idle,
+  // blocked re-check, wake, retry — and nothing is charged. The stored
+  // wake is the reset itself.
+  if (g.quotaBlockedUntil > now) {
+    const at = Math.max(g.quotaBlockedUntil, opts.notBefore ?? 0);
+    scheduleWake(g, at, `${opts.reason} [quota-blocked: daily free quota exhausted, parked until the 00:00 UTC reset]`, prompt);
+    saveGoal(db, g);
+    return {
+      action: "wake_scheduled",
+      reason: `${opts.reason} — quota-blocked, no push until reset wake in ${Math.round((at - now) / 60_000)}m`,
+    };
+  }
+  // HARD budget gate (2026-12-22): budget_limit is a stop, not a stretch.
+  // The Dec 21 cadence made at-budget pushes continue at 4h pacing;
+  // Monica still reached 15 pushes against a limit of 12 on Dec 22.
+  // Config-level pacing failed twice, so this is code: at budget, the
+  // only thing scheduled is a wake just past the UTC day roll. Den's
+  // directives still queue in the inbox (capture is not a push) and ride
+  // the first post-roll push.
   const budget = budgetState(g, cfg.dailyRequestBudget);
-  const minIntervalMs = budget.atBudget
-    ? Math.max(cfg.minPushIntervalSeconds * 1000, 4 * 3600_000)
-    : cfg.minPushIntervalSeconds * 1000;
-  if (budget.atBudget) opts = { ...opts, reason: `${opts.reason} [daily budget ${budget.used}/${budget.limit} reached — 4h pacing]` };
+  if (budget.atBudget) {
+    const at = Math.max(nextBudgetReset(now), opts.notBefore ?? 0);
+    scheduleWake(g, at, `${opts.reason} [daily budget ${budget.used}/${budget.limit} reached — hard stop until day roll]`, prompt);
+    saveGoal(db, g);
+    return {
+      action: "wake_scheduled",
+      reason: `${opts.reason} — daily budget ${budget.used}/${budget.limit} reached, hard stop: wake at day roll in ${Math.round((at - now) / 60_000)}m`,
+    };
+  }
+  const minIntervalMs = cfg.minPushIntervalSeconds * 1000;
   const earliest = Math.max(
     opts.notBefore ?? 0,
     g.lastPushAt ? g.lastPushAt + minIntervalMs : 0,
@@ -1158,6 +1193,13 @@ export async function applyTurnVerdict(
     g.lastReason = judge.reason;
     const wakeAt = quotaWakeAt(judge.reason, g.consecutiveTransportFailures)
       ?? Date.now() + backoffMs(g.consecutiveTransportFailures);
+    // A daily-quota judge failure parks the goal in code (2026-12-22):
+    // pushOrSchedule's hard quota gate reads this field, so no later
+    // path (stall, idle, blocked re-check, sweeper) can push or grade
+    // until the reset.
+    if (isDailyQuotaError(judge.reason)) {
+      g.quotaBlockedUntil = Math.max(g.quotaBlockedUntil, wakeAt);
+    }
     return {
       ...(await pushOrSchedule(db, g, agentId,
         `${continuationFor(g)}\n\n[goal plugin] The previous turn could not be graded (judge unavailable ${g.consecutiveTransportFailures}x). Do the work; this turn will be graded at its end.`,

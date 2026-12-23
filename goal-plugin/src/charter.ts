@@ -224,3 +224,16 @@ export function budgetState(g: GoalRow, defaultLimit: number): { used: number; l
   const used = g.budgetDay === budgetDay() ? g.budgetUsed : 0;
   return { used, limit, atBudget: limit > 0 && used >= limit };
 }
+
+/** Next UTC day roll (00:01 UTC): the budget counter resets with the day,
+ * so a hard budget stop wakes just past it. */
+export function nextBudgetReset(now = Date.now()): number {
+  const d = new Date(now);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 1);
+}
+
+/** Next daily free-quota reset (00:05 UTC, matching quotaWakeAt). */
+export function nextQuotaReset(now = Date.now()): number {
+  const d = new Date(now);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 5);
+}

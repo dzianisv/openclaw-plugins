@@ -193,6 +193,11 @@ export interface GoalRow {
   budgetDay: string;
   budgetUsed: number;
   budgetLimit: number;
+  /** Daily-quota park (2026-12-22): set when a daily-quota 429 is
+   * observed; while it is in the future, NO plugin push, reflector eval
+   * or judge call fires for this goal — the only wake is the reset.
+   * 0 = not parked. */
+  quotaBlockedUntil: number;
   /** Row revision for revision-checked saves (bumped on every save). */
   rowRevision: number;
   /** Signature of linked-work states at the last grading (artifact delta). */
@@ -242,6 +247,7 @@ CREATE TABLE IF NOT EXISTS goals (
   budget_day TEXT NOT NULL DEFAULT '',
   budget_used INTEGER NOT NULL DEFAULT 0,
   budget_limit INTEGER NOT NULL DEFAULT 0,
+  quota_blocked_until INTEGER NOT NULL DEFAULT 0,
   row_revision INTEGER NOT NULL DEFAULT 1,
   last_linked_sig TEXT NOT NULL DEFAULT ''
 );
@@ -356,6 +362,7 @@ function rowFromDb(r: Record<string, unknown>): GoalRow {
     budgetDay: String(r.budget_day ?? ""),
     budgetUsed: Number(r.budget_used ?? 0),
     budgetLimit: Number(r.budget_limit ?? 0),
+    quotaBlockedUntil: Number(r.quota_blocked_until ?? 0),
     rowRevision: Number(r.row_revision ?? 1),
     lastLinkedSig: String(r.last_linked_sig ?? ""),
   };
@@ -416,6 +423,10 @@ export function openRegistry(dbPath: string): DatabaseSync {
     ["last_linked_sig", "TEXT NOT NULL DEFAULT ''"],
   ]) {
     if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE goals ADD COLUMN ${col} ${ddl}`);
+  }
+  // Migration: daily-quota park (2026-12-22 hard gates).
+  if (!cols.some((c) => c.name === "quota_blocked_until")) {
+    db.exec("ALTER TABLE goals ADD COLUMN quota_blocked_until INTEGER NOT NULL DEFAULT 0");
   }
   // Agent is the identity (TDD §2). Archive any duplicate rows for one agent
   // (keep the canonical :main row, else the freshest) before the unique
@@ -500,9 +511,9 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
       judge_outage_alerted, waiting_on, waiting_reason, waiting_until,
       pending_human_decisions, pending_request, pending_eval, last_denial,
       next_wake_at, wake_prompt, wake_reason, last_push_at, paused_by, revision,
-      repo, milestone, budget_day, budget_used, budget_limit, row_revision, last_linked_sig
+      repo, milestone, budget_day, budget_used, budget_limit, quota_blocked_until, row_revision, last_linked_sig
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     )
     ON CONFLICT(session_key) DO UPDATE SET
       agent_id=excluded.agent_id, goal=excluded.goal,
@@ -527,6 +538,7 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
       paused_by=excluded.paused_by, revision=excluded.revision,
       repo=excluded.repo, milestone=excluded.milestone, budget_day=excluded.budget_day,
       budget_used=excluded.budget_used, budget_limit=excluded.budget_limit,
+      quota_blocked_until=excluded.quota_blocked_until,
       row_revision=excluded.row_revision, last_linked_sig=excluded.last_linked_sig`,
   ).run(
     g.sessionKey, g.agentId, g.goal, g.acceptanceCriteria, g.verification, g.userAsk,
@@ -540,7 +552,7 @@ export function saveGoal(db: DatabaseSync, g: GoalRow): void {
     g.pendingEval ? JSON.stringify(g.pendingEval) : "",
     g.lastDenial, g.nextWakeAt, g.wakePrompt, g.wakeReason, g.lastPushAt, g.pausedBy, g.revision,
     g.repo, g.milestone ? JSON.stringify(g.milestone) : "", g.budgetDay, g.budgetUsed,
-    g.budgetLimit, g.rowRevision, g.lastLinkedSig,
+    g.budgetLimit, g.quotaBlockedUntil, g.rowRevision, g.lastLinkedSig,
   );
   rememberRow(g);
 }
@@ -586,6 +598,7 @@ export function newGoalRow(sessionKey: string, agentId: string): GoalRow {
     pendingHumanDecisions: [], pendingRequest: null, pendingEval: null, lastDenial: "",
     nextWakeAt: 0, wakePrompt: "", wakeReason: "", lastPushAt: 0, pausedBy: "", revision: 1,
     repo: "", milestone: null, budgetDay: "", budgetUsed: 0, budgetLimit: 0,
+    quotaBlockedUntil: 0,
     rowRevision: 1, lastLinkedSig: "",
   };
 }
