@@ -54,6 +54,7 @@ import {
   type LinkedItemState,
 } from "./nudge.js";
 import { judgeGoal, isDailyQuotaError, type JudgeOptions } from "./judge.js";
+import { toolCallHasSideEffect, claimsCompletion } from "./effects.js";
 import { type PushOptions, type ScheduleTurnFn } from "./push.js";
 import {
   reflectorSessionKey, isReflectorSession, buildReflectorPrompt, parseReflectorVerdict,
@@ -78,6 +79,8 @@ interface PluginConfig {
   verdictTimeoutSeconds?: number;
   minPushIntervalSeconds?: number;
   idleWakeMinutes?: number;
+  safetyWakeMinutes?: number;
+  boardPollMinutes?: number;
   dbPath?: string;
   dryRun?: boolean;
   charters?: unknown;
@@ -190,6 +193,8 @@ export default definePluginEntry({
       verdictTimeoutSeconds: typeof pc.verdictTimeoutSeconds === "number" && pc.verdictTimeoutSeconds > 0 ? pc.verdictTimeoutSeconds : DEFAULT_CONFIG.verdictTimeoutSeconds,
       minPushIntervalSeconds: typeof pc.minPushIntervalSeconds === "number" && pc.minPushIntervalSeconds >= 0 ? pc.minPushIntervalSeconds : DEFAULT_CONFIG.minPushIntervalSeconds,
       idleWakeMinutes: typeof pc.idleWakeMinutes === "number" && pc.idleWakeMinutes > 0 ? pc.idleWakeMinutes : DEFAULT_CONFIG.idleWakeMinutes,
+      safetyWakeMinutes: typeof pc.safetyWakeMinutes === "number" && pc.safetyWakeMinutes > 0 ? pc.safetyWakeMinutes : DEFAULT_CONFIG.safetyWakeMinutes,
+      boardPollMinutes: typeof pc.boardPollMinutes === "number" && pc.boardPollMinutes > 0 ? pc.boardPollMinutes : DEFAULT_CONFIG.boardPollMinutes,
       charters: parseCharters(pc.charters),
       ownerSenderIds: Array.isArray(pc.ownerSenderIds)
         ? pc.ownerSenderIds.filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim())
@@ -416,6 +421,14 @@ export default definePluginEntry({
           if (goal.pendingEval) continue; // the eval (or its timeout) drives next
           // A future wake owns this goal; a due wake is the sweeper's job.
           if (goal.nextWakeAt > Date.now()) continue;
+          // Event-driven rework (2026-12-23): the periodic driver scan no
+          // longer pushes ACTIVE goals at all. Turn-end reactions, the
+          // sweeper's event wakes (directive, board change) and the 12h
+          // safety wake own them; a 10-minute polling nudge on top was
+          // the quota burn this rework removes. The driver still resumes
+          // waiting goals whose linked work went terminal, and the
+          // initial (post-restart) scan still pushes stopped goals.
+          if (goal.status === "active" && trigger === "periodic") continue;
           if (goal.status === "active" && trigger !== "initial" && !isIdle(goal)) {
             // Mid-turn or just pushed. The turn-end hook reacts the moment
             // the turn ends; scanning must not queue a second turn.
@@ -483,6 +496,11 @@ export default definePluginEntry({
     const reflectorState = ((globalThis as unknown as {
       __goalReflectorState?: { seeded: Set<string>; dispatching: Set<string>; sweeping: boolean; sweeperStarted: boolean; lastEvalSig: Map<string, string> };
     }).__goalReflectorState ??= { seeded: new Set<string>(), dispatching: new Set<string>(), sweeping: false, sweeperStarted: false, lastEvalSig: new Map<string, string>() });
+    // Board-poll throttle (2026-12-23 event wakes): last snapshot check
+    // per agent, in memory — a restart costs at most one early re-check.
+    const boardPollState = ((globalThis as unknown as {
+      __goalBoardPollState?: { lastCheck: Map<string, number> };
+    }).__goalBoardPollState ??= { lastCheck: new Map<string, number>() });
 
     const judgeOptsFor = (agentId: string): JudgeOptions => ({
       agentId,
@@ -1023,6 +1041,39 @@ export default definePluginEntry({
             goal.status = "active"; goal.consecutiveTransportFailures = 0; saveGoal(getDb(), goal);
             log(`sweeper: resumed legacy plugin pause for ${goal.sessionKey}`);
           }
+          // Board-event poll (2026-12-23): the sweeper checks the charter
+          // repo's board snapshot on its own tick — gh only, no model
+          // call, throttled per agent and behind fetchBoardSnapshot's own
+          // 5-minute cache. A hash change (issue opened/closed/retitled/
+          // relabelled) is a real event: arm a due wake below and the
+          // normal due-wake path pushes it (budget/quota/min-interval
+          // gates inside pushOrSchedule still apply). First sighting
+          // only records the hash. While quota-parked or at budget the
+          // hash is recorded silently — the reset/day-roll wake carries
+          // the fresh board in its prompt context anyway.
+          if (goal.repo && (goal.status === "active" || goal.status === "waiting")) {
+            const lastCheck = boardPollState.lastCheck.get(goal.agentId) ?? 0;
+            if (Date.now() - lastCheck >= cfg.boardPollMinutes * 60_000) {
+              boardPollState.lastCheck.set(goal.agentId, Date.now());
+              const snap = await fetchBoardSnapshot(goal.repo);
+              if (snap && !snap.error && snap.hash) {
+                const changed = !!goal.boardHash && snap.hash !== goal.boardHash;
+                if (snap.hash !== goal.boardHash) {
+                  goal.boardHash = snap.hash;
+                  saveGoal(getDb(), goal);
+                }
+                if (changed && goal.status === "active" && goal.quotaBlockedUntil <= Date.now()
+                  && !budgetState(goal, cfg.dailyRequestBudget).atBudget) {
+                  goal.nextWakeAt = Date.now();
+                  if (!goal.wakePrompt) goal.wakeReason = `board change event on ${goal.repo} — live board moved since the last check`;
+                  saveGoal(getDb(), goal);
+                  log(`event: board changed for ${goal.agentId} (${goal.repo}, open=${snap.openIssues}) — wake armed for ${goal.sessionKey}`);
+                } else if (changed) {
+                  log(`event: board changed for ${goal.agentId} (${goal.repo}) — recorded, no wake (status=${goal.status}, quota/budget gate)`);
+                }
+              }
+            }
+          }
           // Due wake: the decision was made at the event that stopped the
           // session; this only executes it. Waits resume here too — the
           // wake is the resume, no external cron involved.
@@ -1041,13 +1092,28 @@ export default definePluginEntry({
             }
             continue;
           }
-          // Idle active goal with no eval, no request, no wake: an event
-          // was lost (gateway restart, killed turn, duplicate-eval gate
-          // before 2026-12-18). Push it; the min interval paces repeats.
-          if (goal.status === "active" && !goal.nextWakeAt && isIdle(goal)) {
-            const b = budgetState(goal, cfg.dailyRequestBudget);
-            if (b.atBudget) log(`sweeper: ${goal.agentId} at daily budget ${b.used}/${b.limit} — hard stop, pushOrSchedule wakes at day roll`);
-            await nudgeGoal(goal, "periodic");
+          // SAFETY WAKE (2026-12-23): an active goal with no eval, no
+          // request and no wake gets NO polling push anymore — polling
+          // was the quota burn. It gets a wake armed safetyWakeMinutes
+          // out, labelled as the backstop it is. Events (directive,
+          // board change, verdict, wait expiry, quota reset) replace it
+          // with a sooner wake; if none ever comes, this one fires and
+          // the cycle re-arms. A missed event can no longer stall a
+          // goal forever, and silence costs zero model calls.
+          if (goal.status === "active" && !goal.nextWakeAt) {
+            const at = Date.now() + cfg.safetyWakeMinutes * 60_000;
+            scheduleWake(goal, at,
+              `safety wake — backstop only: no event (directive, board change, verdict, wait expiry) for ${Math.round(cfg.safetyWakeMinutes / 60)}h; not a poll`);
+            saveGoal(getDb(), goal);
+            log(`sweeper: safety wake armed for ${goal.sessionKey} at ${new Date(at).toISOString()} (backstop, no polling push)`);
+          }
+          // A waiting goal that somehow carries no wake gets a re-check
+          // wake armed the same way (waits normally carry their own).
+          if (goal.status === "waiting" && !goal.nextWakeAt) {
+            const at = goal.waitingUntil > Date.now() ? goal.waitingUntil : Date.now() + 240 * 60_000;
+            scheduleWake(goal, at, `wait on ${goal.waitingOn || "subagents"} re-check — safety arm (wait carried no wake)`);
+            saveGoal(getDb(), goal);
+            log(`sweeper: wait re-check safety wake armed for ${goal.sessionKey} at ${new Date(at).toISOString()}`);
           }
         }
       } catch {
@@ -1096,8 +1162,8 @@ export default definePluginEntry({
     // tool calls (its event is runId/messages/success/error only), so this
     // is the honest signal, and an unseen run is "unknown", never zero.
     const runState = ((globalThis as unknown as {
-      __goalRunState?: { seen: Map<string, number>; tools: Map<string, number> };
-    }).__goalRunState ??= { seen: new Map<string, number>(), tools: new Map<string, number>() });
+      __goalRunState?: { seen: Map<string, number>; tools: Map<string, { total: number; effects: number }> };
+    }).__goalRunState ??= { seen: new Map<string, number>(), tools: new Map<string, { total: number; effects: number }>() });
     const pruneRuns = () => {
       if (runState.seen.size <= 500) return;
       const cutoff = Date.now() - 6 * 3600_000;
@@ -1123,6 +1189,27 @@ export default definePluginEntry({
         createdAt: args.at || Date.now(), processedAt: 0, processedNote: "", includedPushes: 0, dedupKey,
       });
       if (saved) log(`directive: captured Den's message for ${args.agentId} from ${args.sessionKey} via ${args.via} (${saved.id}, ${text.length} chars) — it rides the next main push verbatim`);
+      if (saved) {
+        // Event wake (2026-12-23): a directive IS an event — Den should
+        // not wait for a backoff or the safety wake to expire. Arm a
+        // wake 30s out (the sweeper fires it; pushOrSchedule's budget /
+        // quota / min-interval gates still apply at fire time, and the
+        // directive rides that push verbatim via pushContext). An
+        // existing sooner wake or stored wake prompt is left untouched;
+        // only the time moves earlier.
+        try {
+          const g = getGoalByAgent(getDb(), args.agentId);
+          if (g && (g.status === "active" || g.status === "waiting") && g.pausedBy !== "human" && !g.pendingEval) {
+            const at = Date.now() + 30_000;
+            if (!g.nextWakeAt || g.nextWakeAt > at) {
+              g.nextWakeAt = at;
+              if (!g.wakePrompt) g.wakeReason = "directive from Den — event wake";
+              saveGoal(getDb(), g);
+              log(`directive: event wake armed for ${args.agentId} at ${new Date(at).toISOString()} (${saved.id})`);
+            }
+          }
+        } catch { /* wake-arming must never break capture */ }
+      }
       return !!saved;
     };
     if (cfg.charters.length > 0 && cfg.ownerSenderIds.length > 0) {
@@ -1151,7 +1238,15 @@ export default definePluginEntry({
       const runId = String(readField(event, "runId") ?? readField(ctx, "runId") ?? "");
       if (runId) {
         runState.seen.set(runId, Date.now());
-        runState.tools.set(runId, (runState.tools.get(runId) ?? 0) + 1);
+        // Static-first judging (2026-12-23): count total calls and
+        // side-effecting calls separately (effects.ts classification —
+        // toolName + params are both on the event in core 2026.11.2).
+        // The turn-end hook grades only runs that changed something.
+        const rec = runState.tools.get(runId) ?? { total: 0, effects: 0 };
+        rec.total += 1;
+        const toolName = String(readField(event, "toolName") ?? readField(ctx, "toolName") ?? "");
+        if (toolCallHasSideEffect(toolName, readField(event, "params"))) rec.effects += 1;
+        runState.tools.set(runId, rec);
       }
     });
 
@@ -1306,34 +1401,51 @@ export default definePluginEntry({
             log(`turn-end: dead turn for ${sessionKey}: ${r.action}: ${r.reason}`);
             return;
           }
-          // Artifact-delta gate (TDD §5): a turn with no tool calls and no
-          // linked-work change does not earn a reflector call. Static code
-          // counts it as a stall with backoff. "No tool calls" is only
-          // claimed when llm_input saw this run and after_tool_call never
-          // fired for it; an unseen run is unknown and gets graded.
+          // Static-first judging (2026-12-23, extends the TDD §5
+          // artifact-delta gate): the reflector grades a turn ONLY when
+          // the turn changed something —
+          //   * a tool call with side effects (effects.ts classification
+          //     over after_tool_call's toolName+params), or
+          //   * the linked-work signature moved during the turn, or
+          //   * the response claims completion (always judged).
+          // A seen run with none of those is decided statically: stall
+          // handling exactly as the old no-tool gate did it, zero judge
+          // calls. Read-only turns (reads, searches, gh views) used to
+          // earn a full reflector session each; on the shared free
+          // quota that was pure burn. An UNSEEN run (llm_input never
+          // marked it) is unknown, never zero — it is still graded.
           const runSeen = !!runKey && runState.seen.has(runKey);
-          const toolCalls = runKey ? (runState.tools.get(runKey) ?? 0) : 0;
-          if (runSeen && toolCalls === 0) {
-            const linkedIds = goal.milestone?.linkedTaskIds?.length ? goal.milestone.linkedTaskIds : goal.linkedTaskIds;
-            const sig = linkedIds.length
-              ? (await checkLinkedWork(linkedIds, 30_000)).map((i) => `${i.id}:${i.state}`).join(",")
-              : "";
-            if (!linkedIds.length || sig === goal.lastLinkedSig) {
-              goal.consecutiveStalled += 1;
-              goal.lastReason = `turn with no tool calls and no artifact delta (${goal.consecutiveStalled} stalled) — reflector skipped by static code`;
-              const r = await pushOrSchedule(getDb(), goal, agentId || goal.agentId,
-                `${escalationFor(goal)}\n\n[goal plugin] Your last turn made ZERO tool calls and the linked work did not change, so static code counted it as a stall without spending a reflector call. Prose is not progress: use tools this turn and end with an artifact.`,
-                cfg, makePushOpts(), {
-                  reason: goal.lastReason,
-                  notBefore: goal.consecutiveStalled >= cfg.maxStalledTurns
-                    ? Date.now() + backoffMs(goal.consecutiveStalled - cfg.maxStalledTurns + 1) : 0,
-                  failureLevel: Math.max(goal.consecutiveStalled, 1),
-                });
-              log(`turn-end: no-tool/no-delta stall for ${sessionKey}: ${r.action}: ${r.reason}`);
-              return;
-            }
+          const rec = runKey ? runState.tools.get(runKey) : undefined;
+          const totalCalls = rec?.total ?? 0;
+          const effectCalls = rec?.effects ?? 0;
+          const linkedIds = goal.milestone?.linkedTaskIds?.length ? goal.milestone.linkedTaskIds : goal.linkedTaskIds;
+          const sig = linkedIds.length
+            ? (await checkLinkedWork(linkedIds, 30_000)).map((i) => `${i.id}:${i.state}`).join(",")
+            : "";
+          const linkedChanged = !!linkedIds.length && sig !== goal.lastLinkedSig;
+          if (linkedChanged) {
             goal.lastLinkedSig = sig;
             saveGoal(getDb(), goal);
+          }
+          const changed = effectCalls > 0 || linkedChanged || claimsCompletion(lastResponse);
+          if (runSeen && !changed) {
+            goal.consecutiveStalled += 1;
+            goal.lastReason = totalCalls === 0
+              ? `turn with no tool calls and no artifact delta (${goal.consecutiveStalled} stalled) — reflector skipped by static code`
+              : `turn with ${totalCalls} read-only tool call(s), no side effects and no artifact delta (${goal.consecutiveStalled} stalled) — reflector skipped by static code`;
+            const r = await pushOrSchedule(getDb(), goal, agentId || goal.agentId,
+              `${escalationFor(goal)}\n\n[goal plugin] Your last turn changed nothing — ${totalCalls === 0 ? "zero tool calls" : `${totalCalls} tool call(s), all read-only`} and the linked work did not move — so static code counted it as a stall without spending a reflector call. Prose is not progress: use tools this turn and end with an artifact.`,
+              cfg, makePushOpts(), {
+                reason: goal.lastReason,
+                notBefore: goal.consecutiveStalled >= cfg.maxStalledTurns
+                  ? Date.now() + backoffMs(goal.consecutiveStalled - cfg.maxStalledTurns + 1) : 0,
+                failureLevel: Math.max(goal.consecutiveStalled, 1),
+              });
+            log(`turn-end: static no-change decision for ${sessionKey} (calls=${totalCalls}, effects=${effectCalls}, linkedChanged=false): ${r.action}: ${r.reason}`);
+            return;
+          }
+          if (runSeen) {
+            log(`turn-end: change detected for ${sessionKey} (calls=${totalCalls}, effects=${effectCalls}, linkedChanged=${linkedChanged}) — reflector grades this turn`);
           }
           if (reflectorActive) {
             const d = await dispatchEval(goal, "turn-end", { response: lastResponse });

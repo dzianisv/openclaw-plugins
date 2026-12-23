@@ -150,6 +150,16 @@
       "dailyRequestBudget": {
         "description": "Plugin-caused requests per agent per UTC day (pushes + reflector/judge calls) before pushes stretch to hourly. Default 100.",
         "type": "number"
+      },
+      "safetyWakeMinutes": {
+        "description": "SAFETY WAKE (2026-12-23): the only periodic push left. An active goal carrying no wake gets one armed this many minutes out, so a lost event cannot stall a goal forever; events (directive, board change, verdict, wait expiry) wake sooner. Default 720 (12h).",
+        "type": "number",
+        "minimum": 1
+      },
+      "boardPollMinutes": {
+        "description": "Minutes between sweeper polls of each charter repo board snapshot (gh only, no model call) for board-change event wakes. Default 5.",
+        "type": "number",
+        "minimum": 1
       }
     },
     "type": "object"

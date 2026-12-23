@@ -15,6 +15,7 @@
  * goal on a guess.
  */
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import type { GoalRow } from "./registry.js";
 
 export interface LinkedItemState {
@@ -189,8 +190,22 @@ export interface BoardSnapshot {
   openIssues: number;
   labelCounts: Record<string, number>;
   recent: { number: number; title: string; labels: string[] }[];
+  /** Event-detection hash over the FULL open-issue set (number, title,
+   * labels), not just the recent slice: an issue opening, closing,
+   * being retitled or relabelled (board:* moves) changes it; a mere
+   * comment does not (updatedAt is deliberately excluded). "" when the
+   * fetch failed — an error snapshot is never a board event. */
+  hash: string;
   error?: string;
   at: number;
+}
+
+/** Pure hash of an open-issue list, exported for tests. */
+export function boardHashOf(issues: { number: number; title: string; labels?: { name: string }[] }[]): string {
+  const lines = [...issues]
+    .sort((a, b) => a.number - b.number)
+    .map((i) => `${i.number}|${i.title}|${(i.labels ?? []).map((l) => l.name).sort().join(",")}`);
+  return createHash("sha256").update(lines.join("\n")).digest("hex").slice(0, 24);
 }
 
 const boardCache = new Map<string, BoardSnapshot>();
@@ -214,12 +229,13 @@ export async function fetchBoardSnapshot(repo: string, timeoutMs = 30_000): Prom
       repo, openIssues: issues.length, labelCounts,
       recent: [...issues].sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")))
         .slice(0, 12).map((i) => ({ number: i.number, title: i.title.slice(0, 140), labels: (i.labels ?? []).map((l) => l.name) })),
+      hash: boardHashOf(issues),
       at: Date.now(),
     };
     boardCache.set(repo, snap);
     return snap;
   } catch (err) {
-    return { repo, openIssues: -1, labelCounts: {}, recent: [], at: Date.now(),
+    return { repo, openIssues: -1, labelCounts: {}, recent: [], hash: "", at: Date.now(),
       error: `gh board check failed: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}` };
   }
 }

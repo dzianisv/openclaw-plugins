@@ -100,6 +100,16 @@ export interface GoalConfig {
    * this long is idle (gateway restart, killed turn, lost event) and gets
    * pushed by the in-plugin sweeper. */
   idleWakeMinutes: number;
+  /** SAFETY WAKE (2026-12-23, event-driven rework): the ONLY periodic
+   * push left. An active goal that carries no wake gets one armed this
+   * far out, so a lost event (missed board change, dropped directive)
+   * can never stall a goal forever. It is a backstop, not a poll:
+   * directives, board changes, verdicts and wait expiries all wake the
+   * goal sooner, on the event. */
+  safetyWakeMinutes: number;
+  /** How often the sweeper polls each charter repo's board snapshot
+   * (gh only, no model call) to detect a board-change event. */
+  boardPollMinutes: number;
   dryRun: boolean;
   /** Staff-agent charters (TDD 2026-12-18). Empty = legacy mode: agents
    * declare their own goals. Non-empty = exactly these agents have goals,
@@ -145,6 +155,8 @@ export const DEFAULT_CONFIG: GoalConfig = {
   // projects to ~700 req/day, reserving ~30% for Den's own conversations.
   minPushIntervalSeconds: 7200,
   idleWakeMinutes: 240,
+  safetyWakeMinutes: 720,
+  boardPollMinutes: 5,
   dryRun: false,
   charters: [],
   ownerSenderIds: [],
